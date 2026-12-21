@@ -1,0 +1,17 @@
+[workspace]
+members = [
+    "crates/maralens-engine",
+    "src-tauri",
+]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "GPL-3.0-only"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = false

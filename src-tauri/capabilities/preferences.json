@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "preferences",
+  "description": "Capacidades mínimas para ventana de preferencias sin acceso a archivos originales (RNF10)",
+  "windows": ["preferences"],
+  "permissions": [
+    "core:default",
+    "dialog:allow-save"
+  ]
+}

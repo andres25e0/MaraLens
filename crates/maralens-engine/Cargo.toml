@@ -1,0 +1,67 @@
+[package]
+name = "maralens-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Headless non-destructive RAW/photo processing engine and SQLite catalog for MaraLens"
+
+[features]
+default = ["gpu-wgpu", "ai-onnx"]
+gpu-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
+ai-onnx = ["dep:ort"]
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25", default-features = false, features = [
+    "jpeg",
+    "png",
+    "tiff",
+    "webp",
+    "bmp",
+    "gif",
+    "ico",
+    "tga",
+    "pnm",
+    "hdr",
+    "exr",
+    "qoi",
+    "rayon",
+] }
+jpeg-encoder = "0.6"
+kamadak-exif = "0.6"
+moxcms = "0.7"
+png = "0.17"
+rawler = "0.7"
+rayon = "1.10"
+rusqlite = { version = "0.35", features = ["bundled", "backup"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tiff = "0.9"
+uuid = { version = "1.16", features = ["v4", "serde"] }
+walkdir = "2.5"
+
+# Optional GPU acceleration via wgpu + WGSL (falls back to CPU seamlessly)
+wgpu = { version = "24", optional = true }
+pollster = { version = "0.4", optional = true }
+bytemuck = { version = "1.22", features = ["derive"], optional = true }
+
+# Optional local offline ONNX Runtime AI segmentation (DirectML GPU on Windows + CPU fallback)
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "copy-dylibs", "directml", "api-31"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_UI_ColorSystem",
+] }
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Imaging",
+    "Win32_System_Com",
+] }
+
+[dev-dependencies]
+tempfile = "3.19"

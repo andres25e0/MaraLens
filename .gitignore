@@ -1,0 +1,16 @@
+# Build & dependencies
+node_modules/
+dist/
+target/
+src-tauri/target/
+src-tauri/gen/
+
+# OS & editor
+.DS_Store
+Thumbs.db
+*.log
+.maralens_data/
+tsconfig.node.zip
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm

@@ -1,0 +1,34 @@
+[package]
+name = "maralens"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MaraLens desktop photo editor built with Rust, Tauri 2, and React"
+
+[lib]
+name = "maralens_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+maralens-engine = { path = "../crates/maralens-engine" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = { version = "1.0", features = [] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1.16", features = ["v4"] }
+jpeg-encoder = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_ColorSystem",
+] }
+
+[dev-dependencies]
+png = "0.17"
+tempfile = "3.19"
