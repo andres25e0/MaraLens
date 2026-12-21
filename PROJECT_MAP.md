@@ -1,6 +1,6 @@
 # Mapa de Navegación del Proyecto — MaraLens
 
-Guía arquitectónica y mapa completo de archivos para navegar, mantener y extender **MaraLens** (editor fotográfico no destructivo de escritorio 100 % local para Windows 11 x64, licenciado bajo `GPL-3.0-only`).
+Guía arquitectónica y mapa completo de archivos para navegar, mantener y extender **MaraLens** (editor fotográfico no destructivo de escritorio 100 % local para Windows 11 x64, licenciado bajo [`GPL-3.0-only`](LICENSE)).
 
 ---
 
@@ -19,7 +19,7 @@ flowchart TD
     end
 
     subgraph TAURI["Shell de Escritorio — Tauri 2 (src-tauri/src/)"]
-        TLIB["lib.rs (Arranque, panic hook, registro de 49 comandos IPC)"]
+        TLIB["lib.rs (Arranque, panic hook, registro de comandos IPC)"]
         CMD["commands.rs (AppState y comandos async off-UI-thread)"]
         CACHE["cache.rs (Caché 2 niveles: 24 previews 1600px + 1 full-res, worker miniaturas)"]
         MON["monitor.rs (Perfil ICC del monitor Windows WCS/GDI)"]
@@ -86,52 +86,57 @@ flowchart LR
 
 ## 3. Árbol de Directorios y Mapa de Archivos
 
-### Raíz del Workspace
+### Raíz del Workspace y Documentación
 | Archivo / Carpeta | Propósito |
 | --- | --- |
-| [Cargo.toml](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/Cargo.toml) | Workspace Cargo (`maralens-engine` + `src-tauri`) y perfil `release` (`opt-level=3`, `lto="thin"`). |
-| [package.json](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/package.json) | Scripts de frontend (`dev`, `build`, `tauri`) y dependencias React/Vite/Lucide. |
-| [rust-toolchain.toml](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/rust-toolchain.toml) | Toolchain fijado `x86_64-pc-windows-msvc` para compilaciones reproducibles. |
-| [PROJECT_MAP.md](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/PROJECT_MAP.md) | Este mapa arquitectónico y guía rápida de navegación. |
-| [README.md](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/README.md) | Documentación de usuario, características y pasos de compilación. |
-| [THIRD_PARTY_LICENSES.md](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/THIRD_PARTY_LICENSES.md) | Inventario de licencias de crates Rust, paquetes npm y modelos ONNX. |
-| [SHA256SUMS.txt](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/SHA256SUMS.txt) | Sumas criptográficas SHA-256 de `maralens.exe` y del instalador NSIS. |
+| [README.md](README.md) | Página principal del proyecto, características, índice de documentación y compilación. |
+| [Lista_de_requerimientos.pdf](Lista_de_requerimientos.pdf) | Documento original completo de requerimientos funcionales y técnicos (20 páginas). |
+| [docs/REQUISITOS.md](docs/REQUISITOS.md) | Especificación en Markdown y matriz de trazabilidad (`RF01–RF38`, `RNF01–RNF16`, `CP01–CP09`, `F01–F02`). |
+| [docs/GUIA_DE_USO.md](docs/GUIA_DE_USO.md) | Manual de usuario: instalación, flujo de trabajo, atajos de teclado, máscaras IA y exportación. |
+| [PROJECT_MAP.md](PROJECT_MAP.md) | Este mapa arquitectónico y guía rápida de navegación. |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Guía de colaboración y criterios de aceptación de cambios. |
+| [LICENSE](LICENSE) | Licencia libre oficial **GNU General Public License v3.0 (`GPL-3.0-only`)**. |
+| [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) | Inventario de licencias de crates Rust, paquetes npm y modelos ONNX. |
+| [SHA256SUMS.txt](SHA256SUMS.txt) | Sumas criptográficas SHA-256 de `maralens.exe` y del instalador NSIS. |
+| [Cargo.toml](Cargo.toml) | Workspace Cargo (`maralens-engine` + `src-tauri`) y perfil `release` (`opt-level=3`, `lto="thin"`). |
+| [package.json](package.json) | Scripts de frontend (`dev`, `build`, `tauri`) y dependencias React/Vite/Lucide. |
+| [rust-toolchain.toml](rust-toolchain.toml) | Toolchain fijado `x86_64-pc-windows-msvc` para compilaciones reproducibles. |
 
 ---
 
 ### Motor Fotográfico Headless (`crates/maralens-engine/`)
-Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada para futuras plataformas (F01).
+Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada para futuras plataformas (`F01`).
 
 | Módulo | Responsabilidad principal |
 | --- | --- |
-| [lib.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/lib.rs) | Fachada pública del motor, re-exportaciones y pruebas de aceptación (`CP01`–`CP08`). |
-| [decode.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/decode.rs) | Validación por firma mágica, límites de seguridad, decodificación RAW (`rawler`), decodificación nativa Windows WIC para HEIC/HEIF/AVIF **con extracción de perfiles ICC Display P3 (`IWICColorContext`)**, lectura EXIF `Make`/`Model`/`ColorSpace`/`InteropIndex` (`R03` = Adobe RGB), detección de Apple HDR Gain Map / Android Ultra HDR, LUT 8-bit y miniaturas rápidas. |
-| [color.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/color.rs) | Gestión de color ICC v2/v4 (`moxcms`), conversiones exactas sRGB/Display P3/Adobe RGB/Rec.2020 ↔ lineal `f32`, multiplicadores de balance de blancos y cuentagotas gris. |
-| [camera_profiles.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/camera_profiles.rs) | Detección automática de escala de color (`DetectedColorSpace`) y fabricante (`CameraMakeArchetype`), más 17 arquetipos de perfil de cámara/teléfono (**Apple iPhone Display P3 / Vívido HDR / Apple Log**, **Canon Estándar / Retrato / Paisaje / C-Log**, **Sony ST / S-Cinetone / Retrato / S-Log3**, **Nikon**, **Fujifilm Classic Chrome / Velvia**, **Android Display P3**, **Neutro**). |
-| [recipe.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/recipe.rs) | Esquema estricto y versionado de `Recipe`, `MaskLayer`, `PresetDocument`, `AdjustmentGroup`, validación finita y rectángulo inscrito para enderezado. |
-| [geometry.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/geometry.rs) | Orientación EXIF, rotación 90°, enderezado sin esquinas vacías, recorte normalizado, downscaler de área lineal y `ViewportPhotoMapper` (mapeo afín invertible para fijar máscaras al espacio de la foto). |
-| [masks.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/masks.rs) | Evaluación de máscaras no destructivas (Radial isotrópica, Lineal, Pincel, IA Persona/Sujeto/Cielo/Objeto/Capa, Luminancia y Color), caché LRU de alfa (`MASK_ALPHA_CACHE`), rasterización de trazos y mezcla local en espacio lineal. |
-| [pipeline.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/pipeline.rs) | Evaluador de píxeles en CPU (`PreparedPixelParams`), interpolador de curvas `CurveLut` (Fritsch-Carlson), Claridad, reducción de ruido/enfoque por bloques con halo sin costuras e histograma RGB de 256 bins. |
-| [gpu.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/gpu.rs) | Compute Shader WGSL (`wgpu`) residente en VRAM (`ResidentGpuSlot`) con paridad exacta frente a CPU (incluye Perfil de Cámara, Calibración, HSL, Color Grading, Curvas e histograma atómico en GPU). |
-| [ai_segmentation.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/ai_segmentation.rs) | Motor IA local multi-modelo sobre ONNX Runtime (`ort` + DirectML GPU / CPU): **DETR-ResNet50-Panoptic** (200 clases COCO-Panoptic completas a 800 px), **MobileSAM** (fusión multi-punto positivo+negativo + selección coherente de objeto completo), **MODNet** (recorte fino de cabello con protección anti-falsos positivos en mascotas/paisajes) y Guided Filter. |
-| [segmentation.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/segmentation.rs) | Respaldo clásico de visión por computadora (Sujeto, Cielo, Objeto) y algoritmo de Auto-Tono en 1 clic. |
-| [catalog.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/catalog.rs) | Catálogo SQLite WAL no destructivo, importación paralela en transacción única, historial Undo/Redo por foto, filtros, revinculación con SHA-256, ajustes JSON, sincronización por lotes atómica y respaldos en caliente. |
-| [export.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/export.rs) | Planificación anti-colisiones y exportación atómica (temporal → validación → publicación) en JPEG, TIFF 16-bit y PNG 8-bit con incrustación ICC y eliminación de GPS. |
-| [security.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/security.rs) | Validación canónica de rutas autorizadas (`AuthorizedScope`) y detección de unidades extraíbles en Windows. |
-| [error.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/error.rs) y [diagnostics.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/src/diagnostics.rs) | Códigos de error estructurados y registro de diagnósticos sanitizados sin datos personales. |
-| [tests/functional_audit.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/crates/maralens-engine/tests/functional_audit.rs) | Auditoría funcional completa: pruebas sobre fotografías reales (IA DETR/SAM/MODNet), escalas de color Display P3 / Adobe RGB, perfiles Canon/Sony/Apple y paridad CPU vs GPU WGSL. |
+| [lib.rs](crates/maralens-engine/src/lib.rs) | Fachada pública del motor, re-exportaciones y pruebas de aceptación (`CP01`–`CP08` y sesión de 120 fotos). |
+| [decode.rs](crates/maralens-engine/src/decode.rs) | Validación por firma mágica, límites de seguridad, decodificación RAW (`rawler`), decodificación nativa Windows WIC para HEIC/HEIF/AVIF **con extracción de perfiles ICC Display P3 (`IWICColorContext`)**, lectura EXIF `Make`/`Model`/`ColorSpace`/`InteropIndex` (`R03` = Adobe RGB), detección de Apple HDR Gain Map / Android Ultra HDR, LUT 8-bit y miniaturas rápidas. |
+| [color.rs](crates/maralens-engine/src/color.rs) | Gestión de color ICC v2/v4 (`moxcms`), conversiones exactas sRGB/Display P3/Adobe RGB/Rec.2020 ↔ lineal `f32`, multiplicadores de balance de blancos y cuentagotas gris. |
+| [camera_profiles.rs](crates/maralens-engine/src/camera_profiles.rs) | Detección automática de escala de color (`DetectedColorSpace`) y fabricante (`CameraMakeArchetype`), más 17 arquetipos de perfil de cámara/teléfono (**Apple iPhone Display P3 / Vívido HDR / Apple Log**, **Canon Estándar / Retrato / Paisaje / C-Log**, **Sony ST / S-Cinetone / Retrato / S-Log3**, **Nikon**, **Fujifilm Classic Chrome / Velvia**, **Android Display P3**, **Neutro**). |
+| [recipe.rs](crates/maralens-engine/src/recipe.rs) | Esquema estricto y versionado de `Recipe`, `MaskLayer`, `PresetDocument`, `AdjustmentGroup`, validación finita y rectángulo inscrito para enderezado. |
+| [geometry.rs](crates/maralens-engine/src/geometry.rs) | Orientación EXIF, rotación 90°, enderezado sin esquinas vacías, recorte normalizado, downscaler de área lineal y `ViewportPhotoMapper` (mapeo afín invertible para fijar máscaras al espacio de la foto). |
+| [masks.rs](crates/maralens-engine/src/masks.rs) | Evaluación de máscaras no destructivas (Radial isotrópica, Lineal, Pincel, IA Persona/Sujeto/Cielo/Objeto/Capa, Luminancia y Color), caché LRU de alfa (`MASK_ALPHA_CACHE`), rasterización de trazos y mezcla local en espacio lineal. |
+| [pipeline.rs](crates/maralens-engine/src/pipeline.rs) | Evaluador de píxeles en CPU (`PreparedPixelParams`), interpolador de curvas `CurveLut` (Fritsch-Carlson), Claridad, reducción de ruido/enfoque por bloques con halo sin costuras e histograma RGB de 256 bins. |
+| [gpu.rs](crates/maralens-engine/src/gpu.rs) | Compute Shader WGSL (`wgpu`) residente en VRAM (`ResidentGpuSlot`) con paridad exacta frente a CPU (incluye Perfil de Cámara, Calibración, HSL, Color Grading, Curvas e histograma atómico en GPU). |
+| [ai_segmentation.rs](crates/maralens-engine/src/ai_segmentation.rs) | Motor IA local multi-modelo sobre ONNX Runtime (`ort` + DirectML GPU / CPU): **DETR-ResNet50-Panoptic** (200 clases COCO-Panoptic completas a 800 px), **MobileSAM** (fusión multi-punto positivo+negativo + selección coherente de objeto completo), **MODNet** (recorte fino de cabello con protección anti-falsos positivos en mascotas/paisajes) y Guided Filter. |
+| [segmentation.rs](crates/maralens-engine/src/segmentation.rs) | Respaldo clásico de visión por computadora (Sujeto, Cielo, Objeto) y algoritmo de Auto-Tono en 1 clic. |
+| [catalog.rs](crates/maralens-engine/src/catalog.rs) | Catálogo SQLite WAL no destructivo, importación paralela en transacción única, historial Undo/Redo por foto, filtros, revinculación con SHA-256, ajustes JSON, sincronización por lotes atómica y respaldos en caliente. |
+| [export.rs](crates/maralens-engine/src/export.rs) | Planificación anti-colisiones y exportación atómica (temporal → validación → publicación) en JPEG, TIFF 16-bit y PNG 8-bit con incrustación ICC y eliminación de GPS. |
+| [security.rs](crates/maralens-engine/src/security.rs) | Validación canónica de rutas autorizadas (`AuthorizedScope`) y detección de unidades extraíbles en Windows. |
+| [error.rs](crates/maralens-engine/src/error.rs) y [diagnostics.rs](crates/maralens-engine/src/diagnostics.rs) | Códigos de error estructurados y registro de diagnósticos sanitizados sin datos personales. |
+| [tests/functional_audit.rs](crates/maralens-engine/tests/functional_audit.rs) | Auditoría funcional completa: pruebas sobre fotografías reales (IA DETR/SAM/MODNet), escalas de color Display P3 / Adobe RGB, perfiles Canon/Sony/Apple y paridad CPU vs GPU WGSL. |
 
 ---
 
 ### Backend de Escritorio Tauri (`src-tauri/`)
 | Archivo | Responsabilidad principal |
 | --- | --- |
-| [src/main.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src-tauri/src/main.rs) | Punto de entrada Windows (`windows_subsystem = "windows"`). |
-| [src/lib.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src-tauri/src/lib.rs) | Inicialización de Tauri, resolución de modelos locales ONNX, hook de pánico y registro de comandos IPC. |
-| [src/cache.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src-tauri/src/cache.rs) | Caché LRU de 2 niveles (`TwoTierSourceCache`: 24 previews 1600 px + 1 full-res 1:1), claves VRAM y pool de workers de miniaturas en segundo plano. |
-| [src/commands.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src-tauri/src/commands.rs) | `AppState` y comandos `#[tauri::command]` asíncronos (importación, render binario IPC, detección IA, presets, lotes y exportación). |
-| [src/monitor.rs](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src-tauri/src/monitor.rs) | Lectura del perfil ICC del monitor activo en Windows (`WcsGetDefaultColorProfile`). |
-| [tauri.conf.json](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src-tauri/tauri.conf.json) | Configuración de ventana, capacidades mínimas, empaquetado NSIS offline y recursos (`DirectML.dll` + modelos `.onnx`). |
+| [src/main.rs](src-tauri/src/main.rs) | Punto de entrada Windows (`windows_subsystem = "windows"`). |
+| [src/lib.rs](src-tauri/src/lib.rs) | Inicialización de Tauri, resolución de modelos locales ONNX, hook de pánico y registro de comandos IPC. |
+| [src/cache.rs](src-tauri/src/cache.rs) | Caché LRU de 2 niveles (`TwoTierSourceCache`: 24 previews 1600 px + 1 full-res 1:1), claves VRAM y pool de workers de miniaturas en segundo plano. |
+| [src/commands.rs](src-tauri/src/commands.rs) | `AppState` y comandos `#[tauri::command]` asíncronos (importación, render binario IPC, detección IA, presets, lotes y exportación). |
+| [src/monitor.rs](src-tauri/src/monitor.rs) | Lectura del perfil ICC del monitor activo en Windows (`WcsGetDefaultColorProfile`). |
+| [tauri.conf.json](src-tauri/tauri.conf.json) | Configuración de ventana, capacidades mínimas, empaquetado NSIS offline y recursos (`DirectML.dll` + modelos `.onnx`). |
 | `resources/models/` | 4 redes neuronales locales open-source (`detr_panoptic.onnx`, `mobilesam_encoder.onnx`, `mobilesam_decoder.onnx`, `modnet_portrait.onnx`) + `DirectML.dll`. |
 
 ---
@@ -139,19 +144,19 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 ### Interfaz de Usuario React + TypeScript (`src/`)
 | Archivo | Responsabilidad principal |
 | --- | --- |
-| [src/main.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/main.tsx) & [src/index.css](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/index.css) | Punto de entrada React, `ErrorBoundary` y hoja de estilos oscura estilo Lightroom Classic. |
-| [src/App.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/App.tsx) | Estado maestro, cola de render progresivo (960 px al arrastrar → 1600 px al soltar), pre-carga de vecinos, atajos globales y flujos de máscaras IA. |
-| [src/types/maralens.ts](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/types/maralens.ts) | Contratos TypeScript espejados con Rust (`Recipe`, `CameraColorProfile`, `MaskLayer`, `PhotoRecord`, `hydrateRecipe`). |
-| [src/api/backend.ts](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/api/backend.ts) | Wrapper tipado sobre `invoke`, decodificador binario `ArrayBuffer → ImageData` y diálogos nativos. |
-| [src/utils/geometry.ts](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/utils/geometry.ts) | Espejo TypeScript de `ViewportPhotoMapper` para proyectar handles de máscaras y trazos de pincel bajo rotación/enderezado/recorte. |
-| [src/utils/format.ts](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/utils/format.ts) | Etiquetas localizadas en español (grupos, perfiles de cámara, espacios de color, proporciones) e interpolador SVG de curvas. |
-| [src/components/ViewportCanvas.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/ViewportCanvas.tsx) | Lienzo interactivo Zero-Copy, zoom real 100 %, vista Antes/Después dividida, recorte interactivo, pincel, caja MobileSAM y manija de rotación directa en máscaras radiales. |
-| [src/components/RightPanel.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/RightPanel.tsx) | Panel de Revelado (`React.memo`): Histograma, **Selector de Perfil de Cámara y Escala de Color**, Luz, Balance de Blancos, Presencia, Color, Calibración RGB/Blancos, HSL 8 bandas, Gradación 3 vías, Curvas, Detalle y pestañas de Máscaras/Recorte. |
-| [src/components/MasksPanel.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/MasksPanel.tsx) | Estudio de Capas IA (descubrimiento multi-capa, Persona, Sujeto, Cielo, Objeto MobileSAM) y controles locales de cada máscara. |
-| [src/components/LeftPanel.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/LeftPanel.tsx) | Navegador, árbol de carpetas, filtros combinables, ajustes preestablecidos JSON e historial de revisiones. |
-| [src/components/LibraryGrid.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/LibraryGrid.tsx) & [Filmstrip.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/Filmstrip.tsx) | Cuadrícula de biblioteca y tira inferior de miniaturas con concurrencia limitada y limpieza de Blob URLs. |
-| [TopBar.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/TopBar.tsx), [HistogramView.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/HistogramView.tsx), [ToneCurveEditor.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/ToneCurveEditor.tsx), [DevelopSlider.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/DevelopSlider.tsx) | Barra superior, histograma Canvas, editor interactivo de curvas y sliders táctiles/teclado. |
-| [ImportDialog.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/ImportDialog.tsx), [ExportDialog.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/ExportDialog.tsx), [BatchSyncDialog.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/BatchSyncDialog.tsx), [PreferencesDialog.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/PreferencesDialog.tsx), [RelinkDialog.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/RelinkDialog.tsx), [ConfirmDialog.tsx](file:///c:/Users/andre/OneDrive/Documentos/MaraLens/src/components/ConfirmDialog.tsx) | Diálogos modales accesibles (importación, exportación, sincronización de lotes, preferencias/GPU/IA/caché y revinculación). |
+| [src/main.tsx](src/main.tsx) & [src/index.css](src/index.css) | Punto de entrada React, `ErrorBoundary` y hoja de estilos oscura estilo Lightroom Classic. |
+| [src/App.tsx](src/App.tsx) | Estado maestro, cola de render progresivo (960 px al arrastrar → 1600 px al soltar), pre-carga de vecinos, atajos globales y flujos de máscaras IA. |
+| [src/types/maralens.ts](src/types/maralens.ts) | Contratos TypeScript espejados con Rust (`Recipe`, `CameraColorProfile`, `MaskLayer`, `PhotoRecord`, `hydrateRecipe`). |
+| [src/api/backend.ts](src/api/backend.ts) | Wrapper tipado sobre `invoke`, decodificador binario `ArrayBuffer → ImageData` y diálogos nativos. |
+| [src/utils/geometry.ts](src/utils/geometry.ts) | Espejo TypeScript de `ViewportPhotoMapper` para proyectar handles de máscaras y trazos de pincel bajo rotación/enderezado/recorte. |
+| [src/utils/format.ts](src/utils/format.ts) | Etiquetas localizadas en español (grupos, perfiles de cámara, espacios de color, proporciones) e interpolador SVG de curvas. |
+| [src/components/ViewportCanvas.tsx](src/components/ViewportCanvas.tsx) | Lienzo interactivo Zero-Copy, zoom real 100 %, vista Antes/Después dividida, recorte interactivo, pincel, caja MobileSAM y manija de rotación directa en máscaras radiales. |
+| [src/components/RightPanel.tsx](src/components/RightPanel.tsx) | Panel de Revelado (`React.memo`): Histograma, **Selector de Perfil de Cámara y Escala de Color**, Luz, Balance de Blancos, Presencia, Color, Calibración RGB/Blancos, HSL 8 bandas, Gradación 3 vías, Curvas, Detalle y pestañas de Máscaras/Recorte. |
+| [src/components/MasksPanel.tsx](src/components/MasksPanel.tsx) | Estudio de Capas IA (descubrimiento multi-capa, Persona, Sujeto, Cielo, Objeto MobileSAM) y controles locales de cada máscara. |
+| [src/components/LeftPanel.tsx](src/components/LeftPanel.tsx) | Navegador, árbol de carpetas, filtros combinables, ajustes preestablecidos JSON e historial de revisiones. |
+| [src/components/LibraryGrid.tsx](src/components/LibraryGrid.tsx) & [Filmstrip.tsx](src/components/Filmstrip.tsx) | Cuadrícula de biblioteca y tira inferior de miniaturas con concurrencia limitada y limpieza de Blob URLs. |
+| [TopBar.tsx](src/components/TopBar.tsx), [HistogramView.tsx](src/components/HistogramView.tsx), [ToneCurveEditor.tsx](src/components/ToneCurveEditor.tsx), [DevelopSlider.tsx](src/components/DevelopSlider.tsx) | Barra superior, histograma Canvas, editor interactivo de curvas y sliders táctiles/teclado. |
+| [ImportDialog.tsx](src/components/ImportDialog.tsx), [ExportDialog.tsx](src/components/ExportDialog.tsx), [BatchSyncDialog.tsx](src/components/BatchSyncDialog.tsx), [PreferencesDialog.tsx](src/components/PreferencesDialog.tsx), [RelinkDialog.tsx](src/components/RelinkDialog.tsx), [ConfirmDialog.tsx](src/components/ConfirmDialog.tsx) | Diálogos modales accesibles (importación, exportación, sincronización de lotes, preferencias/GPU/IA/caché y revinculación). |
 
 ---
 

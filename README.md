@@ -1,59 +1,115 @@
 # MaraLens
 
-Editor fotográfico no destructivo de código abierto para **Windows 11 x64**, construido con **Rust**, **Tauri 2** y **React + TypeScript**, con estética de cuarto oscuro inspirada en **Adobe Lightroom Classic**.
+[![Licencia: GPL-3.0](https://img.shields.io/badge/Licencia-GPL--3.0--only-blue.svg)](LICENSE)
+[![Plataforma: Windows 11 x64](https://img.shields.io/badge/Plataforma-Windows%2011%20x64-0078D6.svg)](#compilación-y-pruebas-desde-el-código-fuente)
+[![Stack: Rust + Tauri 2 + React](https://img.shields.io/badge/Stack-Rust%20%7C%20Tauri%202%20%7C%20React-orange.svg)](PROJECT_MAP.md)
+[![100 % Local y Offline](https://img.shields.io/badge/Privacidad-100%25%20Local%20y%20Offline-2ea44f.svg)](docs/REQUISITOS.md)
 
-Todo el flujo funciona **100 % en local**, sin cuenta, sin conexión, sin suscripción, sin marca de agua y con telemetría desactivada por defecto.
+**MaraLens** es un editor fotográfico no destructivo de **código abierto y software libre** para **Windows 11 x64**, desarrollado con **Rust**, **Tauri 2** y **React + TypeScript**, con una interfaz de cuarto oscuro inspirada en **Adobe Lightroom Classic**.
 
-## Características principales (v1.0)
+Todo el flujo funciona **100 % en local**: sin cuenta, sin conexión a internet, sin suscripción, sin marca de agua y con telemetría desactivada por defecto.
 
-- **Biblioteca local SQLite no destructiva (RF01–RF07, RF29):** guarda referencias a originales en disco (nunca altera los archivos fuente), valida firmas reales de archivo (JPEG, PNG, TIFF RGB 8/16 bits, DNG, NEF, CR2), evita duplicados por ruta normalizada, distingue nombres iguales en carpetas distintas, genera miniaturas orientadas en cola cancelable/reanudable, permite estrellas (0–5), favoritas, filtros combinables y revinculación con verificación de huella criptográfica.
-- **Visor estilo Lightroom Classic (RF08–RF11):** escala real 100 % (1 píxel de imagen = 1 píxel físico ajustado a `devicePixelRatio`), zoom con rueda anclado al cursor, desplazamiento con `Espacio + arrastrar`, comparación temporal manteniendo `\` (o vista dividida) sin añadir pasos al historial, paneles colapsables a partir de `1280 × 720` y navegación completa por teclado.
-- **Revelado RAW lineal, perfiles de cámara y gestión ICC (RF12–RF15):** conversión de RAW (29 formatos: DNG, CR2, CR3, NEF, ARW, RAF, ORF, RW2…), HEIC/HEIF/AVIF vía Windows WIC con lectura de perfiles ICC Display P3 (`IWICColorContext`), detección EXIF DCF `R03` (Adobe RGB 1998) y marcas HDR Gain Map hacia espacio de trabajo **RGB lineal flotante**; incluye selector de **Perfil de Cámara** para **Apple iPhone (Display P3 Natural / Vívido HDR / Apple Log)**, **Canon (Estándar / Retrato / Paisaje / C-Log)**, **Sony (ST / S-Cinetone / Retrato / S-Log3)**, **Nikon**, **Fujifilm (Classic Chrome / Velvia)** y **Android Display P3**, ejecutados en GPU VRAM y CPU con paridad exacta.
-- **Máscaras locales y Estudio de Capas IA 100 % offline (F02):** redes neuronales locales sobre ONNX Runtime + DirectML GPU (`DETR-ResNet50-Panoptic` 200 clases, `MobileSAM` interactivo clic/recuadro con fusión multi-punto y `MODNet` para recorte fino de cabello) más máscaras paramétricas radiales/lineales/pincel/luminancia ancladas al espacio real de la fotografía (giran y se recortan en sincronía exacta con la imagen).
-- **Arquitectura modular y mapa de navegación (RNF01–RNF12):**
-  - Consulta [PROJECT_MAP.md](PROJECT_MAP.md) para ver el diagrama de arquitectura completo, el flujo de datos y el mapa archivo por archivo.
-  - `crates/maralens-engine`: biblioteca pura en Rust (`decode`, `color`, `camera_profiles`, `geometry`, `masks`, `pipeline`, `gpu`, `ai_segmentation`, `catalog`, `export`, `security`).
-  - `src-tauri`: caché LRU de dos niveles (`cache.rs`), transporte binario IPC (`commands.rs`) y lectura ICC de pantalla (`monitor.rs`).
-  - Respaldo consistente de SQLite previo a migraciones (`RNF01`), purga segura de caché (`RNF02`), aceleración opcional `wgpu` WGSL con respaldo automático en CPU (`RNF06`), accesibilidad WCAG 2.2 AA (`RNF07–RNF08`), capacidades Tauri acotadas por ventana con validación canónica de rutas en Rust (`RNF10`) y diagnóstico local depurado sin datos personales (`RNF12`).
+---
 
-## Requisitos del entorno de desarrollo (Windows 11 x64)
+## Documentación del Proyecto
 
-1. **Git** y **Visual Studio Code** (extensiones `rust-analyzer` y `Tauri`).
-2. **Visual Studio Build Tools 2022** con carga de trabajo *Desarrollo de escritorio con C++* (enlazador MSVC y Windows 11 SDK).
+| Documento | Descripción |
+| --- | --- |
+| [**Lista de Requerimientos (PDF original)**](Lista_de_requerimientos.pdf) | Especificación técnica y funcional original completa (20 páginas, v1.0). |
+| [**Especificación y Matriz de Requisitos**](docs/REQUISITOS.md) | Versión legible en Markdown con trazabilidad completa (`RF01–RF38`, `RNF01–RNF16`, `CP01–CP09`, `F01–F02`) y mapa de pruebas. |
+| [**Guía de Uso**](docs/GUIA_DE_USO.md) | Manual paso a paso: instalación, importación, atajos de teclado, perfiles de cámara, máscaras IA y exportación segura. |
+| [**Mapa de Navegación y Arquitectura**](PROJECT_MAP.md) | Diagramas Mermaid, flujo lineal de color y guía archivo por archivo para desarrolladores. |
+| [**Guía de Contribución**](CONTRIBUTING.md) | Flujo para reportar fallos, abrir *Pull Requests* y criterios de calidad. |
+| [**Licencia Libre (GPL-3.0)**](LICENSE) | Texto oficial completo de la *GNU General Public License v3.0*. |
+| [**Licencias de Terceros**](THIRD_PARTY_LICENSES.md) | Inventario transparente de crates Rust, paquetes npm y modelos ONNX locales. |
+| [**Sumas de Integridad (`SHA256SUMS.txt`)**](SHA256SUMS.txt) | Huellas criptográficas SHA-256 de los binarios de publicación. |
+
+---
+
+## Características Principales (v1.0)
+
+- **Biblioteca local SQLite no destructiva (`RF01–RF07`, `RF29`):** guarda únicamente referencias en disco sin modificar jamás los originales; valida firmas reales de archivo, deduplica por ruta normalizada, genera miniaturas orientadas en cola cancelable/reanudable, soporta estrellas (`0–5`), favoritas, filtros combinables y revinculación con verificación `SHA-256`.
+- **Visor estilo Lightroom Classic (`RF08–RF11`):** escala real `100 %` (`1 px = 1 px` físico ajustado a DPI), zoom con rueda anclado al cursor, desplazamiento con `Espacio + arrastrar`, comparación temporal manteniendo `\` (o vista dividida) sin ensuciar el historial, paneles colapsables desde `1280 × 720` y navegación completa por teclado.
+- **Revelado RAW lineal, gestión ICC y 17 Perfiles de Cámara (`RF12–RF15`, `RF21`):**
+  - Compatible con **29 formatos RAW** (`DNG`, `CR2`, `CR3`, `NEF`, `ARW`, `RAF`, `ORF`, `RW2`…), **HEIC/HEIF/AVIF** vía Windows WIC con lectura de perfiles ICC **Display P3** (`IWICColorContext`), detección EXIF DCF `R03` (**Adobe RGB 1998**), Apple HDR Gain Map / Android Ultra HDR, `JPEG`, `PNG`, `TIFF` 8/16-bit, `WebP`, `EXR` y `HDR`.
+  - Perfiles con paridad CPU/GPU para **Apple iPhone** (*Display P3 Natural*, *Vívido HDR*, *Apple Log*), **Canon** (*Estándar*, *Retrato*, *Paisaje*, *C-Log*), **Sony** (*ST*, *S-Cinetone*, *Retrato*, *S-Log3*), **Nikon**, **Fujifilm** (*Classic Chrome*, *Velvia*) y **Android Display P3**.
+- **Suite de color, curvas y detalle (`RF16–RF28`):** exposición en pasos de `0.1 EV`, contraste con pivote lineal `0.18`, luces/sombras/blancos/negros, balance de blancos con cuentagotas gris, **mezclador HSL de 8 bandas**, **calibración primaria RGB y escala de blancos**, **gradación en 3 vías**, curvas `RGB` *Fritsch-Carlson*, recorte, enderezado sin esquinas vacías y reducción de ruido/enfoque por bloques sin costuras.
+- **Máscaras locales e Inteligencia Artificial 100 % offline (`F02`):** inferencia local con ONNX Runtime + DirectML GPU/CPU (`DETR-ResNet50-Panoptic` 200 clases, `MobileSAM` interactivo clic/recuadro y `MODNet` para recorte fino de cabello) más máscaras radiales, lineales, pincel, luminancia y color fijadas al espacio de la foto (*photo-space*: giran y se recortan en sincronía exacta con la imagen).
+- **Historial, lotes atómicos y exportación segura (`RF30–RF38`):** deshacer/rehacer persistente en SQLite, presets JSON versionados, sincronización en lote con reversión atómica en 1 paso y exportación atómica (temporal → validación → publicación) en **Web** (JPEG sRGB sin GPS), **Archivo** (TIFF 16-bit) y **Diseño** (PNG 8-bit) sin sobrescribir jamás originales.
+- **Rendimiento, accesibilidad y privacidad (`RNF01–RNF16`):** Compute Shader WGSL residente en VRAM (`wgpu`) con respaldo completo en CPU, caché LRU de dos niveles, accesibilidad WCAG 2.2 AA, capacidades Tauri mínimas con validación canónica de rutas en Rust y diagnóstico local sanitizado.
+
+---
+
+## Arquitectura del Proyecto
+
+```text
+MaraLens/
+├── crates/maralens-engine/   # Motor puro en Rust sin UI (RAW, color, GPU WGSL, IA ONNX, SQLite, exportación)
+├── src-tauri/                # Backend Tauri 2 Windows (IPC binario, caché LRU 2 niveles, ICC monitor, modelos ONNX)
+├── src/                      # Interfaz React 18 + TypeScript + Vite (estilo Lightroom Classic)
+├── docs/                     # Documentación legible en Markdown (REQUISITOS.md, GUIA_DE_USO.md)
+├── Lista_de_requerimientos.pdf
+├── PROJECT_MAP.md            # Diagramas de arquitectura y mapa detallado archivo por archivo
+├── LICENSE                   # GNU General Public License v3.0 completa
+└── THIRD_PARTY_LICENSES.md   # Licencias de dependencias y modelos IA
+```
+
+Para explorar la arquitectura en detalle y localizar rápidamente cada módulo, consulta [**PROJECT_MAP.md**](PROJECT_MAP.md).
+
+---
+
+## Compilación y Pruebas desde el Código Fuente
+
+### Requisitos en Windows 11 x64
+1. **Git** y **Visual Studio Code** (recomendado: extensiones `rust-analyzer` y `Tauri`).
+2. **Visual Studio Build Tools 2022** con la carga de trabajo *Desarrollo de escritorio con C++* (MSVC + Windows 11 SDK).
 3. **WebView2 Runtime** (incluido en Windows 11).
 4. **Rustup** con destino `x86_64-pc-windows-msvc` (fijado en `rust-toolchain.toml`).
 5. **Node.js LTS** y **npm**.
 
-> **Nota sobre Control Inteligente de Aplicaciones (Windows 11 Smart App Control):** si Windows 11 tiene activado *Control Inteligente de Aplicaciones* en modo de cumplimiento, el sistema bloqueará los binarios nativos sin firma generados localmente durante la compilación (`build_script_build.exe` de Cargo y el módulo nativo de Rollup, código `4551`). Para compilar en desarrollo local, el usuario puede desactivarlo en *Seguridad de Windows → Control de aplicaciones y navegador → Configuración de Control inteligente de aplicaciones*.
+> **Nota sobre Control Inteligente de Aplicaciones (Windows 11 Smart App Control):** si está activado en modo de cumplimiento, Windows puede bloquear binarios nativos sin firma generados localmente durante la compilación (código `4551`). Para compilar en local, revisa *Seguridad de Windows → Control de aplicaciones y navegador → Control inteligente de aplicaciones*.
 
-## Reproducción y compilación
+### Comandos
 
 ```powershell
 # 1. Instalar dependencias de frontend respetando package-lock.json
 npm ci
 
-# 2. Ejecutar pruebas unitarias y de aceptación del motor (CP01, CP04, CP05, CP06, CP07)
-cargo test -p maralens-engine -- --nocapture
+# 2. Verificar tipos y compilación de la interfaz (TypeScript + Vite)
+npm run build
 
-# 3. Ejecutar en modo desarrollo de escritorio
+# 3. Ejecutar la suite completa de pruebas en release (motor, CP01–CP08, IA ONNX, color y paridad GPU)
+cargo test --release --workspace -- --nocapture --test-threads=1
+
+# 4. Ejecutar en modo desarrollo de escritorio
 npm run tauri dev
 
-# 4. Generar ejecutable de producción e instalador NSIS con WebView2 offlineInstaller (RNF13-RNF14)
+# 5. Compilar ejecutable de producción (.exe) e instalador NSIS sin conexión (RNF13–RNF14)
 npm run tauri build
 ```
 
-Artefactos generados (workspace Cargo):
+Artefactos generados:
 - Ejecutable de producción: `target/release/maralens.exe`
-- Instalador NSIS sin conexión: `target/release/bundle/nsis/MaraLens_1.0.0_x64-setup.exe`
+- Instalador NSIS offline: `target/release/bundle/nsis/MaraLens_1.0.0_x64-setup.exe`
 
-Para verificar las sumas SHA-256 de publicación (`RNF16`, registradas en `SHA256SUMS.txt`):
+Verificación de integridad `SHA-256` ([`SHA256SUMS.txt`](SHA256SUMS.txt)):
 
 ```powershell
 Get-FileHash target\release\maralens.exe, target\release\bundle\nsis\*.exe -Algorithm SHA256
 ```
 
-## Licencia y firma de código
+---
 
-- Código propio licenciado bajo **GPL-3.0-only** (ver [LICENSE](LICENSE)).
-- Inventario de licencias de terceros disponible en [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+## Licencia Libre y de Código Abierto
+
+**MaraLens** es **software libre y de código abierto**, publicado bajo la licencia **[GNU General Public License v3.0 (`GPL-3.0-only`)](LICENSE)**.
+
+Esto garantiza a cualquier persona las cuatro libertades esenciales del software libre:
+1. **Usar** el programa libremente con cualquier propósito (personal, educativo o comercial), sin registros ni suscripciones.
+2. **Estudiar** cómo funciona leyendo todo su código fuente.
+3. **Modificar** el programa para adaptarlo a tus necesidades.
+4. **Redistribuir** copias originales o modificadas, manteniendo siempre la misma licencia libre `GPL-3.0` y el acceso al código fuente.
+
+- Consulta el texto legal completo en [**LICENSE**](LICENSE).
+- Consulta las licencias compatibles de bibliotecas y modelos IA empaquetados en [**THIRD_PARTY_LICENSES.md**](THIRD_PARTY_LICENSES.md).
 - Las compilaciones locales de desarrollo no incluyen firma de código Authenticode; las publicaciones oficiales indicarán explícitamente el estado de firma en sus notas de versión.
