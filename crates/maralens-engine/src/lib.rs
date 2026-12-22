@@ -11,11 +11,13 @@ pub mod gpu;
 pub mod masks;
 pub mod pipeline;
 pub mod recipe;
+pub mod removal;
 pub mod security;
 pub mod segmentation;
 
 pub use ai_segmentation::{
-    discover_models_dir, AiEngineStatus, AiSegmentationEngine, DetectedLayer, SamPointPrompt,
+    discover_models_dir, AiEngineStatus, AiSegmentationEngine, DetectedLayer, RemovableObject,
+    SamPointPrompt,
 };
 pub use camera_profiles::{
     classify_icc_description, CameraColorProfile, CameraMakeArchetype, CameraProfileParams,
@@ -582,7 +584,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let web_settings = ExportSettings::preset_web(export_dir.clone());
-        let web_res = execute_export_batch(&tasks, &web_settings, &scope, &orig_keys, &cancel, |_, _, _| {});
+        let web_res = execute_export_batch(&tasks, &web_settings, &scope, &orig_keys, &cancel, &|_, img| Ok(img), |_, _, _| {});
         assert_eq!(web_res.completed, 2);
         assert_ne!(web_res.items[0].output_path, web_res.items[1].output_path);
 
@@ -594,12 +596,12 @@ mod tests {
 
         // Archive 16-bit TIFF export
         let arch_settings = ExportSettings::preset_archive(export_dir.clone());
-        let arch_res = execute_export_batch(&tasks[..1], &arch_settings, &scope, &orig_keys, &cancel, |_, _, _| {});
+        let arch_res = execute_export_batch(&tasks[..1], &arch_settings, &scope, &orig_keys, &cancel, &|_, img| Ok(img), |_, _, _| {});
         assert_eq!(arch_res.completed, 1);
 
         // Design 8-bit PNG preserving alpha
         let des_settings = ExportSettings::preset_design(export_dir.clone());
-        let des_res = execute_export_batch(&tasks[..1], &des_settings, &scope, &orig_keys, &cancel, |_, _, _| {});
+        let des_res = execute_export_batch(&tasks[..1], &des_settings, &scope, &orig_keys, &cancel, &|_, img| Ok(img), |_, _, _| {});
         assert_eq!(des_res.completed, 1);
         let out_png = PathBuf::from(des_res.items[0].output_path.as_ref().unwrap());
         use image::ImageDecoder as _;
@@ -842,6 +844,7 @@ mod tests {
             &scope,
             &orig_keys,
             &cancel,
+            &|_, img| Ok(img),
             |_, _, _| {},
         );
         assert_eq!(run1.completed, 11);
@@ -861,6 +864,7 @@ mod tests {
             &scope,
             &orig_keys,
             &cancel,
+            &|_, img| Ok(img),
             |_, _, _| {},
         );
         assert_eq!(run2.completed, 1);

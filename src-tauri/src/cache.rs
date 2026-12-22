@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use maralens_engine::removal::PatchUndo;
 use maralens_engine::{
     apply_geometry_and_scale, decode_fast_thumbnail_rgb8, decode_to_linear_preview,
     into_exif_oriented, render_prepared_cpu, EngineError, GeometrySettings, LinearImage,
@@ -24,6 +25,7 @@ use maralens_engine::{
 use tauri::{AppHandle, Emitter};
 
 use crate::commands::{lock_unpoisoned, AppState};
+use crate::removals::ResolvedRemovals;
 
 /// Long edge of the Tier-1 interactive previews.
 pub const PREVIEW_LONG_EDGE: u32 = 1600;
@@ -51,11 +53,15 @@ fn prepare_shared(
 pub struct CachedSource {
     /// Unique per decode: keys derived from it can never match a photo relinked to another file.
     pub source_id: u64,
-    /// EXIF-oriented pixels (orientation baked to 1).
+    /// EXIF-oriented pixels (orientation baked to 1), without the objects erased so far.
     pub image: Arc<LinearImage>,
+    /// Which removals `image` includes (0 = none).
+    pub variant: u64,
+    /// Removals in `image` with the pixels they replaced, instead of a second copy of the photo.
+    erased: Vec<(String, Vec<PatchUndo>)>,
     /// Long edge of the original file, to know whether full resolution would add any detail.
     pub original_long_edge: u32,
-    prepared: VecDeque<(GeometrySettings, Option<u32>, Arc<LinearImage>)>,
+    prepared: VecDeque<(u64, GeometrySettings, Option<u32>, Arc<LinearImage>)>,
     max_prepared: usize,
 }
 
@@ -67,6 +73,8 @@ impl CachedSource {
             source_id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             original_long_edge: original_long_edge.max(image.width).max(image.height),
             image: Arc::new(image),
+            variant: 0,
+            erased: Vec::new(),
             prepared: VecDeque::new(),
             max_prepared,
         }
@@ -86,6 +94,34 @@ impl CachedSource {
         (self.image.width, self.image.height)
     }
 
+    /// Erases exactly these objects from the photo, bringing back any other.
+    pub fn set_removals(&mut self, wanted: &ResolvedRemovals) {
+        if self.variant == wanted.variant {
+            return;
+        }
+        if self.max_prepared == 1 {
+            // Uncropped, it shares the pixels: keeping it would copy hundreds of MB below.
+            self.prepared.clear();
+        }
+        let shared = self
+            .erased
+            .iter()
+            .zip(&wanted.items)
+            .take_while(|((key, _), item)| *key == item.key)
+            .count();
+        let image = Arc::make_mut(&mut self.image);
+        for (_, undo) in self.erased.drain(shared..).rev() {
+            for patch in undo.into_iter().rev() {
+                patch.restore(image);
+            }
+        }
+        for item in &wanted.items[shared..] {
+            let undo = item.patches.iter().filter_map(|p| p.apply(image)).collect();
+            self.erased.push((item.key.clone(), undo));
+        }
+        self.variant = wanted.variant;
+    }
+
     /// Returns the cropped, scaled linear image for this geometry, reusing recent results.
     pub fn prepared(
         &mut self,
@@ -95,10 +131,10 @@ impl CachedSource {
         if let Some(pos) = self
             .prepared
             .iter()
-            .position(|(g, edge, _)| *edge == max_long_edge && g == geometry)
+            .position(|(v, g, edge, _)| *v == self.variant && *edge == max_long_edge && g == geometry)
         {
             if let Some(hit) = self.prepared.remove(pos) {
-                let image = hit.2.clone();
+                let image = hit.3.clone();
                 self.prepared.push_front(hit);
                 return image;
             }
@@ -107,7 +143,7 @@ impl CachedSource {
         self.prepared.truncate(self.max_prepared - 1);
         let image = prepare_shared(&self.image, geometry, max_long_edge);
         self.prepared
-            .push_front((geometry.clone(), max_long_edge, image.clone()));
+            .push_front((self.variant, geometry.clone(), max_long_edge, image.clone()));
         image
     }
 }
@@ -143,11 +179,9 @@ impl TwoTierSourceCache {
         self.previews.iter().any(|(id, _)| id == photo_id)
     }
 
-    /// Decoded preview pixels if they are in RAM, without altering the LRU order.
-    pub fn peek_preview_image(&self, photo_id: &str) -> Option<Arc<LinearImage>> {
-        let entry = &self.previews.iter().find(|(id, _)| id == photo_id)?.1;
-        // Never wait here: whoever holds the entry may be busy preparing a render.
-        entry.try_lock().ok().map(|e| e.image.clone())
+    /// Preview in RAM, without altering the LRU order.
+    pub fn peek_preview(&self, photo_id: &str) -> Option<Arc<Mutex<CachedSource>>> {
+        self.previews.iter().find(|(id, _)| id == photo_id).map(|(_, entry)| entry.clone())
     }
 
     pub fn has_full(&self, photo_id: &str) -> bool {
@@ -215,12 +249,14 @@ impl TwoTierSourceCache {
 
 pub fn compute_vram_cache_key(
     source_id: u64,
+    variant: u64,
     geom: &GeometrySettings,
     w: u32,
     h: u32,
 ) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     source_id.hash(&mut hasher);
+    variant.hash(&mut hasher);
     geom.rotate_90_steps.hash(&mut hasher);
     geom.straighten_deg.to_bits().hash(&mut hasher);
     geom.crop.x.to_bits().hash(&mut hasher);
@@ -301,9 +337,14 @@ pub fn generate_and_store_thumbnail(state: &AppState, photo_id: &str) -> Result<
         let (width, height, rgb8) = match &recipe {
             None => decode_fast_thumbnail_rgb8(&validated, THUMB_LONG_EDGE)?,
             Some(recipe) => {
-                let in_memory =
-                    lock_unpoisoned(&state.source_cache).peek_preview_image(photo_id);
-                render_edited_thumbnail(in_memory, &validated, recipe)?
+                let removals = state.resolve_removals(photo_id, &recipe.removals)?;
+                let preview = lock_unpoisoned(&state.source_cache).peek_preview(photo_id);
+                // Never wait here: whoever holds the preview may be busy preparing a render.
+                let in_memory = preview.as_ref().and_then(|p| p.try_lock().ok()).map(|mut p| {
+                    p.set_removals(&removals);
+                    p.image.clone()
+                });
+                render_edited_thumbnail(in_memory, &validated, recipe, &removals)?
             }
         };
 
@@ -335,6 +376,7 @@ fn render_edited_thumbnail(
     in_memory: Option<Arc<LinearImage>>,
     path: &Path,
     recipe: &Recipe,
+    removals: &ResolvedRemovals,
 ) -> Result<(u32, u32, Vec<u8>), EngineError> {
     let base = match in_memory {
         Some(image) => image,
@@ -342,7 +384,11 @@ fn render_edited_thumbnail(
             // Decode enough pixels for the crop to still fill the thumbnail.
             let crop_long = recipe.geometry.crop.w.max(recipe.geometry.crop.h).clamp(0.1, 1.0);
             let edge = ((THUMB_LONG_EDGE as f32 / crop_long) as u32).clamp(480, PREVIEW_LONG_EDGE);
-            Arc::new(decode_to_linear_preview(path, edge)?)
+            let mut image = into_exif_oriented(decode_to_linear_preview(path, edge)?);
+            for patch in removals.items.iter().flat_map(|r| r.patches.iter()) {
+                patch.apply(&mut image);
+            }
+            Arc::new(image)
         }
     };
     let scaled = prepare_shared(&base, &recipe.geometry, Some(THUMB_LONG_EDGE));

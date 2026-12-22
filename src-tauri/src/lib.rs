@@ -1,6 +1,7 @@
 mod cache;
 mod commands;
 mod monitor;
+mod removals;
 
 use std::path::PathBuf;
 use tauri::Manager;
@@ -82,6 +83,10 @@ pub fn run() {
             commands::detect_mask_subject,
             commands::detect_mask_sky,
             commands::detect_mask_object,
+            commands::detect_removable_objects,
+            commands::select_object_to_remove,
+            commands::prepare_removals,
+            commands::warm_up_removal,
             commands::compute_auto_tone,
             commands::list_presets,
             commands::save_preset,

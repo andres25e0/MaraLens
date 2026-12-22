@@ -8,7 +8,7 @@ use maralens_engine::{
     execute_export_batch, eyedropper_wb_from_linear_rgb, geometry_output_dims, is_removable_drive,
     preview_export_plan, sample_patch_from_rgb, AdjustmentGroup, AiEngineStatus,
     AiSegmentationEngine, AuthorizedScope, BatchApplyResult, BatchRevertResult, CacheStats,
-    Catalog, DetectedLayer, DetectedMask, DiagnosticLog, DiagnosticReport, EngineError,
+    Catalog, DetectedLayer, DetectedMask, RemovableObject, DiagnosticLog, DiagnosticReport, EngineError,
     ExportBatchSummary, ExportItemOutcome, ExportSettings, ExportTaskInput, FolderSummary,
     GeometrySettings, HistogramData, ImportPlan, ImportReport, LightSettings, LinearImage,
     OutputColorProfile, PhotoFilter, PhotoRecord, PresetDocument, PresetRecord, Recipe,
@@ -21,6 +21,7 @@ use crate::cache::{
     compute_vram_cache_key, enqueue_thumbnails, ensure_thumbnail, spawn_thumbnail_worker,
     CachedSource, TwoTierSourceCache, PREVIEW_LONG_EDGE,
 };
+use crate::removals::{RemovalStore, ResolvedRemovals};
 use crate::monitor::{query_monitor_profile, LoadedMonitorProfile, MonitorProfileInfo};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -89,6 +90,9 @@ pub struct AppState {
     pub render_engine: Arc<RenderEngine>,
     pub ai_engine: Arc<AiSegmentationEngine>,
     pub source_cache: Arc<Mutex<TwoTierSourceCache>>,
+    pub removals: Arc<RemovalStore>,
+    /// Number of the latest search for removable objects.
+    object_search: Arc<AtomicUsize>,
     pub diagnostics: Arc<DiagnosticLog>,
     pub monitor_profile: Arc<Mutex<LoadedMonitorProfile>>,
     pub thumb_pending: Arc<Mutex<VecDeque<String>>>,
@@ -131,7 +135,9 @@ impl AppState {
             scope: Arc::new(scope),
             render_engine: Arc::new(RenderEngine::new(true)),
             ai_engine: Arc::new(AiSegmentationEngine::new(models_dir)),
+            object_search: Arc::default(),
             source_cache: Arc::new(Mutex::new(TwoTierSourceCache::new(24))),
+            removals: Arc::default(),
             diagnostics: Arc::new(DiagnosticLog::new()),
             monitor_profile: Arc::new(Mutex::new(monitor_profile)),
             thumb_pending: Arc::new(Mutex::new(VecDeque::new())),
@@ -265,9 +271,17 @@ impl AppState {
             .validate()
             .map_err(|e| self.record_err("recipe", e))?;
 
+        // The original shows the photo as it was taken, with every object in place.
+        let removals = if show_original {
+            Arc::new(ResolvedRemovals::default())
+        } else {
+            self.resolve_removals(&photo_id, &recipe.removals)
+                .map_err(|e| self.record_err("removal", e))?
+        };
         let preview_arc = self.load_preview_entry(&photo_id)?;
         let from_preview = {
             let mut preview = lock_unpoisoned(&preview_arc);
+            preview.set_removals(&removals);
             self.preview_suffices(
                 &photo_id,
                 &preview,
@@ -285,6 +299,7 @@ impl AppState {
             None => {
                 let full_arc = self.load_full_entry(&photo_id)?;
                 let mut full = lock_unpoisoned(&full_arc);
+                full.set_removals(&removals);
                 let image = full.prepared(&recipe.geometry, max_long_edge);
                 (full.source_id, full.dims(), image)
             }
@@ -321,6 +336,7 @@ impl AppState {
 
         let cache_key = compute_vram_cache_key(
             source_id,
+            removals.variant,
             &effective_recipe.geometry,
             prepared.width,
             prepared.height,
@@ -673,9 +689,15 @@ pub async fn sample_wb_eyedropper(
 ) -> Result<(f32, f32), String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let removals = st
+            .resolve_removals(&photo_id, &recipe.removals)
+            .map_err(|e| st.record_err("wb_eyedropper", e))?;
         let preview_arc = st.load_preview_entry(&photo_id)?;
-        let view =
-            lock_unpoisoned(&preview_arc).prepared(&recipe.geometry, Some(PREVIEW_LONG_EDGE));
+        let view = {
+            let mut preview = lock_unpoisoned(&preview_arc);
+            preview.set_removals(&removals);
+            preview.prepared(&recipe.geometry, Some(PREVIEW_LONG_EDGE))
+        };
         let patch = sample_patch_from_rgb(view.width, view.height, &view.rgb, norm_x, norm_y);
         eyedropper_wb_from_linear_rgb(patch[0], patch[1], patch[2])
             .map_err(|e| st.record_err("wb_eyedropper", e))
@@ -690,14 +712,23 @@ pub async fn sample_wb_eyedropper(
 // rotating 90°, straightening at any angle, or cropping rotates every mask cleanly!
 // ============================================================================
 
-/// Base photo plus the key AI results are cached under (changes if the photo is relinked).
+/// Base photo plus the key AI results are cached under (changes if the photo is relinked). Objects
+/// already erased are not in it, so they are never detected again.
 fn load_base_photo_for_ai(
     state: &AppState,
     photo_id: &str,
 ) -> Result<(String, Arc<LinearImage>), String> {
+    let recipe = lock_unpoisoned(&state.catalog)
+        .get_active_recipe(photo_id)
+        .map_err(|e| state.record_err("ai", e))?
+        .2;
+    let removals = state
+        .resolve_removals(photo_id, &recipe.removals)
+        .map_err(|e| state.record_err("ai", e))?;
     let preview_arc = state.load_preview_entry(photo_id)?;
-    let p = lock_unpoisoned(&preview_arc);
-    Ok((format!("{}#{}", photo_id, p.source_id), p.image.clone()))
+    let mut p = lock_unpoisoned(&preview_arc);
+    p.set_removals(&removals);
+    Ok((format!("{}#{}#{}", photo_id, p.source_id, p.variant), p.image.clone()))
 }
 
 impl From<DetectedMask> for DetectedMaskResponse {
@@ -821,6 +852,98 @@ pub async fn detect_mask_object(
     })
     .await
     .map_err(|e| format!("Error al detectar objeto: {}", e))?
+}
+
+// ============================================================================
+// OBJECT REMOVAL
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemovalSelection {
+    pub width: u16,
+    pub height: u16,
+    /// Area to erase, in the format recipes store it (base64).
+    pub mask_rle: String,
+    /// The shadow it casts, apart; empty when there is none.
+    pub shadow_rle: String,
+    pub coverage_pct: f32,
+}
+
+fn encode_rle(mask: &maralens_engine::removal::BinaryMask) -> String {
+    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, mask.to_rle())
+}
+
+/// People, animals, vehicles and things that can be erased with one click.
+#[tauri::command]
+pub async fn detect_removable_objects(
+    state: State<'_, AppState>,
+    photo_id: String,
+    detailed: bool,
+) -> Result<Vec<RemovableObject>, String> {
+    let st = state.inner().clone();
+    // Only the latest search matters: the previous one stops as soon as it can.
+    let turn = st.object_search.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || {
+        let (photo_key, img) = load_base_photo_for_ai(&st, &photo_id)?;
+        let cancelled = || st.object_search.load(Ordering::SeqCst) != turn;
+        st.ai_engine.detect_removable(&photo_key, &img, detailed, &cancelled)
+    })
+    .await
+    .map_err(|e| format!("Error al buscar objetos: {}", e))?
+}
+
+/// Object under a click or inside a dragged box, in EXIF-oriented photo space.
+#[tauri::command]
+pub async fn select_object_to_remove(
+    state: State<'_, AppState>,
+    photo_id: String,
+    x: f32,
+    y: f32,
+    box_w: f32,
+    box_h: f32,
+) -> Result<RemovalSelection, String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (photo_key, img) = load_base_photo_for_ai(&st, &photo_id)?;
+        let mask = st.ai_engine.select_removable(&photo_key, &img, x, y, box_w, box_h);
+        Ok(RemovalSelection {
+            width: mask.width as u16,
+            height: mask.height as u16,
+            coverage_pct: mask.coverage_pct(),
+            shadow_rle: maralens_engine::removal::cast_shadow(&img, &mask, &[])
+                .map(|shadow| encode_rle(&shadow))
+                .unwrap_or_default(),
+            mask_rle: encode_rle(&mask),
+        })
+    })
+    .await
+    .map_err(|e| format!("Error al seleccionar el objeto: {}", e))?
+}
+
+/// Computes what a recipe erases before it is saved, so a failure leaves the photo as it was.
+#[tauri::command]
+pub async fn prepare_removals(
+    state: State<'_, AppState>,
+    photo_id: String,
+    recipe: Recipe,
+) -> Result<(), String> {
+    let st = state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        recipe
+            .validate()
+            .and_then(|()| st.resolve_removals(&photo_id, &recipe.removals))
+            .map(|_| ())
+            .map_err(|e| st.record_err("removal", e))
+    })
+    .await
+    .map_err(|e| format!("Error al eliminar el objeto: {}", e))?
+}
+
+/// Loads the removal model in the background when its panel is opened.
+#[tauri::command]
+pub fn warm_up_removal(state: State<'_, AppState>) {
+    let engine = state.ai_engine.clone();
+    std::thread::spawn(move || engine.warm_up_inpainting());
 }
 
 #[tauri::command]
@@ -1005,6 +1128,9 @@ pub async fn start_export(
             &st.scope,
             &orig_keys,
             &st.export_cancel,
+            &|task, image| {
+                st.remove_objects_from(&task.photo_id, &task.recipe_snapshot.removals, image)
+            },
             |current, total, outcome| {
                 let _ = app.emit(
                     "export-progress",
@@ -1060,6 +1186,7 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<CacheStats, Strin
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         lock_unpoisoned(&st.source_cache).clear();
+        st.removals.clear();
         lock_unpoisoned(&st.thumb_pending).clear();
         st.thumb_total.store(0, Ordering::SeqCst);
         st.thumb_completed.store(0, Ordering::SeqCst);
@@ -1291,5 +1418,123 @@ mod tests {
         assert_ne!(edited, paths[0]);
         assert!(edited.exists());
         assert!(!paths[0].exists(), "the superseded thumbnail must not pile up on disk");
+    }
+
+    /// Red square in the middle of a grey photo, and the removal that erases it.
+    fn photo_with_stain(tmp: &TempDir) -> (AppState, String, Recipe) {
+        let photo_dir = tmp.path().join("photos");
+        fs::create_dir_all(&photo_dir).unwrap();
+        let path = photo_dir.join("mancha.png");
+        let inside = |x: u32, y: u32| (270..330).contains(&x) && (170..230).contains(&y);
+        let pixels: Vec<u8> = (0..600 * 400u32)
+            .flat_map(|i| if inside(i % 600, i / 600) { [220, 20, 20] } else { [150, 150, 150] })
+            .collect();
+        let mut enc = png::Encoder::new(fs::File::create(&path).unwrap(), 600, 400);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&pixels).unwrap();
+
+        // Without models the simple fill is used, which gives the same result on every computer.
+        let state = AppState::initialize(tmp.path().join("data"), Some(tmp.path().join("sin_modelos"))).unwrap();
+        state.scope.allow_read_dir(&photo_dir).unwrap();
+        let report = lock_unpoisoned(&state.catalog).import_paths(&[path], false).unwrap();
+        let mask = maralens_engine::removal::BinaryMask {
+            width: 300,
+            height: 200,
+            data: (0..300 * 200u32)
+                .map(|i| ((132..168).contains(&(i % 300)) && (82..118).contains(&(i / 300))) as u8)
+                .collect(),
+        };
+        let mut recipe = Recipe::default();
+        recipe.removals.push(maralens_engine::recipe::RemovalLayer {
+            id: "r1".into(),
+            name: "Mancha".into(),
+            enabled: true,
+            mask_width: 300,
+            mask_height: 200,
+            mask_rle: mask.to_rle(),
+        });
+        (state, report.added_ids[0].clone(), recipe)
+    }
+
+    /// Red minus green at the centre of the rendered photo: high while the stain is there.
+    fn redness(state: &AppState, id: &str, recipe: &Recipe) -> i32 {
+        let payload = state
+            .render_binary_payload(id.into(), recipe.clone(), 1, None, false, false, false, None)
+            .unwrap();
+        let len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        let header: RenderFrameHeader = serde_json::from_slice(&payload[4..4 + len]).unwrap();
+        let centre = (header.height / 2 * header.width + header.width / 2) as usize;
+        let px = &payload[4 + len + centre * 4..];
+        px[0] as i32 - px[1] as i32
+    }
+
+    #[test]
+    fn erased_objects_disappear_everywhere_and_come_back() {
+        let tmp = TempDir::new().unwrap();
+        let (state, id, erased) = photo_with_stain(&tmp);
+        let untouched = Recipe::default();
+        assert!(redness(&state, &id, &untouched) > 100);
+        assert!(redness(&state, &id, &erased).abs() < 12);
+        // Undoing, hiding and moving sliders in between always show the right version.
+        assert!(redness(&state, &id, &untouched) > 100);
+        let mut hidden = erased.clone();
+        hidden.removals[0].enabled = false;
+        assert!(redness(&state, &id, &hidden) > 100);
+        let mut brighter = erased.clone();
+        brighter.light.exposure = 0.4;
+        assert!(redness(&state, &id, &brighter).abs() < 12);
+
+        let before = ensure_thumbnail(&state, &id).unwrap();
+        lock_unpoisoned(&state.catalog).commit_recipe(&id, &erased, "Eliminar").unwrap();
+        let after = ensure_thumbnail(&state, &id).unwrap();
+        assert_ne!(before, after);
+        let thumb = maralens_engine::decode_to_linear(&after).unwrap();
+        let centre = ((thumb.height / 2 * thumb.width + thumb.width / 2) * 3) as usize;
+        assert!((thumb.rgb[centre] - thumb.rgb[centre + 1]).abs() < 0.06);
+
+        // The export starts from the original file and ends up with the same photo.
+        let original = lock_unpoisoned(&state.catalog).get_photo(&id).unwrap().path;
+        let full = maralens_engine::decode_to_linear(Path::new(&original)).unwrap();
+        let exported = state.remove_objects_from(&id, &erased.removals, full).unwrap();
+        let centre = ((200 * 600 + 300) * 3) as usize;
+        assert!((exported.rgb[centre] - exported.rgb[centre + 1]).abs() < 0.03);
+    }
+
+    /// The pixels are kept on disk, and losing them only means computing them again.
+    #[test]
+    fn erased_objects_survive_a_restart_and_a_lost_cache() {
+        let tmp = TempDir::new().unwrap();
+        let (state, id, erased) = photo_with_stain(&tmp);
+        let saved = || {
+            fs::read_dir(tmp.path().join("data").join("cache"))
+                .unwrap()
+                .filter_map(|f| f.ok())
+                .map(|f| f.path())
+                .filter(|p| p.extension().is_some_and(|e| e == "bin"))
+                .collect::<Vec<_>>()
+        };
+        assert!(redness(&state, &id, &erased).abs() < 12);
+        assert_eq!(saved().len(), 1);
+        let computed = state.resolve_removals(&id, &erased.removals).unwrap();
+        drop(state);
+
+        let reopen = || {
+            let state = AppState::initialize(tmp.path().join("data"), Some(tmp.path().join("sin_modelos"))).unwrap();
+            state.scope.allow_read_dir(&tmp.path().join("photos")).unwrap();
+            state
+        };
+        let state = reopen();
+        let read = state.resolve_removals(&id, &erased.removals).unwrap();
+        assert_eq!(read.variant, computed.variant);
+        assert_eq!(
+            maralens_engine::removal::patches_to_bytes(&read.items[0].patches),
+            maralens_engine::removal::patches_to_bytes(&computed.items[0].patches),
+        );
+        assert!(redness(&state, &id, &erased).abs() < 12);
+        drop(state);
+
+        fs::write(&saved()[0], b"roto").unwrap();
+        assert!(redness(&reopen(), &id, &erased).abs() < 12);
     }
 }

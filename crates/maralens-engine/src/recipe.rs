@@ -554,6 +554,23 @@ pub struct MaskLayer {
     pub adjustments: MaskAdjustments,
 }
 
+/// An object erased from the photo. The mask (1 = erase) is anchored to the EXIF-oriented, uncropped
+/// photo; the replacement pixels are derived from it and never stored in the catalog.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RemovalLayer {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub mask_width: u16,
+    pub mask_height: u16,
+    /// Run lengths, see [`crate::removal::BinaryMask::to_rle`].
+    #[serde(with = "mask_bytes")]
+    pub mask_rle: Vec<u8>,
+}
+
+pub const MAX_REMOVALS: usize = 100;
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CurvePoint {
@@ -683,6 +700,10 @@ pub struct Recipe {
     pub geometry: GeometrySettings,
     #[serde(default)]
     pub masks: Vec<MaskLayer>,
+    /// Applied in order, before everything else. Left out when empty so that photos without
+    /// removals can still be opened by earlier versions of MaraLens.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removals: Vec<RemovalLayer>,
 }
 
 impl Default for Recipe {
@@ -702,6 +723,7 @@ impl Default for Recipe {
             detail: DetailSettings::default(),
             geometry: GeometrySettings::default(),
             masks: Vec::new(),
+            removals: Vec::new(),
         }
     }
 }
@@ -722,6 +744,7 @@ impl Recipe {
             || self.detail != def.detail
             || self.geometry != def.geometry
             || !self.masks.is_empty()
+            || !self.removals.is_empty()
     }
 
     pub fn reset_geometry(&mut self) {
@@ -752,10 +775,12 @@ impl Recipe {
         validate_detail(&self.detail)?;
         validate_geometry(&self.geometry)?;
         validate_masks(&self.masks)?;
+        validate_removals(&self.removals)?;
         Ok(())
     }
 
     /// Apply only the selected groups from `source` onto `self` (RF33).
+    /// Erased objects are never copied: they only make sense on the photo they were marked on.
     pub fn apply_groups_from(&mut self, source: &Recipe, groups: &[AdjustmentGroup]) {
         for group in groups {
             match group {
@@ -1199,6 +1224,23 @@ fn validate_brush_strokes(strokes: &[BrushStroke]) -> EngineResult<()> {
             check_finite_range("stroke.x", pt[0], -0.5, 1.5)?;
             check_finite_range("stroke.y", pt[1], -0.5, 1.5)?;
         }
+    }
+    Ok(())
+}
+
+fn validate_removals(removals: &[RemovalLayer]) -> EngineResult<()> {
+    if removals.len() > MAX_REMOVALS {
+        return Err(EngineError::InvalidRecipe {
+            detail: format!("Máximo {MAX_REMOVALS} objetos eliminados por fotografía"),
+        });
+    }
+    for r in removals {
+        if r.mask_width == 0 || r.mask_height == 0 || r.mask_width.max(r.mask_height) > 4096 {
+            return Err(EngineError::InvalidRecipe {
+                detail: "Tamaño inválido en una zona de eliminación de objetos".into(),
+            });
+        }
+        crate::removal::validate_rle(r.mask_width, r.mask_height, &r.mask_rle)?;
     }
     Ok(())
 }

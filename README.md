@@ -47,8 +47,9 @@ No pide permisos de administrador ni necesita internet: incluye los modelos de I
 
 ---
 
-## Características Principales (v1.1)
+## Características Principales (v1.2)
 
+- **Eliminar objetos con IA, sin internet (novedad de la 1.2):** la aplicación encuentra sola personas, vehículos, animales y cosas; haz clic en lo que sobra o píntalo a mano, y **LaMa**, una red de código abierto que viene incluida, rellena el hueco. Incluye la sombra del objeto, conserva el grano y la textura a resolución completa y se puede deshacer siempre: tu foto original no se toca.
 - **Biblioteca local SQLite no destructiva (`RF01–RF07`, `RF29`):** guarda únicamente referencias en disco sin modificar jamás los originales; valida firmas reales de archivo, deduplica por ruta normalizada, genera miniaturas orientadas en cola cancelable/reanudable, soporta estrellas (`0–5`), favoritas, filtros combinables y revinculación con verificación `SHA-256`.
 - **Visor estilo Lightroom Classic (`RF08–RF11`):** escala real `100 %` (`1 px = 1 px` físico ajustado a DPI), zoom con rueda anclado al cursor, desplazamiento con `Espacio + arrastrar`, comparación temporal manteniendo `\` (o vista dividida) sin ensuciar el historial, paneles colapsables desde `1280 × 720` y navegación completa por teclado.
 - **Revelado RAW lineal, gestión ICC y 17 Perfiles de Cámara (`RF12–RF15`, `RF21`):**

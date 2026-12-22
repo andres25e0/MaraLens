@@ -11,15 +11,18 @@
 //!    for interactive click/box object isolation AND refining DETR instance bounding boxes to pixel-sharp silhouettes.
 //! 3. **MODNet (`modnet_portrait.onnx`, Apache-2.0):**
 //!    Dedicated trimap-free human portrait alpha matting network for hair-strand-accurate person cutouts.
+//! 4. **LaMa (`lama_inpaint.onnx`, Apache-2.0):**
+//!    Paints what is behind an erased object (see `removal.rs`).
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::color::linear_to_srgb_clamped;
 use crate::decode::LinearImage;
+use crate::removal::{cast_shadow, selection_from_alpha, BinaryMask, Inpainter, SmoothInpainter};
 use crate::segmentation::{
     detect_object_at as cv_detect_object_at, detect_sky as cv_detect_sky,
     detect_subject as cv_detect_subject, DetectedMask,
@@ -40,6 +43,27 @@ pub struct DetectedLayer {
     pub alpha: Vec<u8>,
 }
 
+/// Something in the photo that can be erased with one click.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemovableObject {
+    pub id: String,
+    pub label: String,
+    pub category: String,
+    pub confidence: f32,
+    pub coverage_pct: f32,
+    pub width: u16,
+    pub height: u16,
+    /// Area to erase, in the format recipes store.
+    #[serde(with = "crate::recipe::mask_bytes")]
+    pub mask_rle: Vec<u8>,
+    /// The shadow it casts, apart and in the same format; empty when there is none.
+    #[serde(with = "crate::recipe::mask_bytes")]
+    pub shadow_rle: Vec<u8>,
+}
+
+/// Long edge of the masks used to erase objects.
+const REMOVAL_MASK_LONG_EDGE: usize = 1600;
+
 /// Summary of the local AI engine readiness (shown in Preferences / Masks Studio).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AiEngineStatus {
@@ -47,6 +71,7 @@ pub struct AiEngineStatus {
     pub has_detr: bool,
     pub has_modnet: bool,
     pub has_sam: bool,
+    pub has_inpaint: bool,
     pub execution_provider: String,
     pub models_dir: String,
 }
@@ -65,8 +90,10 @@ mod onnx_impl {
     use super::*;
     use ort::environment::Environment;
     use ort::session::builder::GraphOptimizationLevel;
-    use ort::session::Session;
+    use ort::session::{RunOptions, Session};
     use ort::value::Tensor;
+
+    use crate::removal::MODEL_SIDE;
 
     #[derive(Clone)]
     struct CachedSamEmbedding {
@@ -108,6 +135,12 @@ mod onnx_impl {
         alpha: Vec<f32>,
     }
 
+    const LAMA_FILE: &str = "lama_inpaint.onnx";
+    const SAM_ENCODER_FILE: &str = "mobilesam_encoder.onnx";
+    const SAM_DECODER_FILE: &str = "mobilesam_decoder.onnx";
+    /// Side of the canvas the silhouette model looks at.
+    const SAM_SIDE: usize = 1024;
+
     pub struct OnnxRuntimePool {
         models_dir: PathBuf,
         env: Option<Environment>,
@@ -116,18 +149,27 @@ mod onnx_impl {
         modnet: Mutex<Option<Session>>,
         sam_enc: Mutex<Option<Session>>,
         sam_dec: Mutex<Option<Session>>,
+        lama: Mutex<Option<Session>>,
         sam_cache: Mutex<Option<CachedSamEmbedding>>,
+        /// Photo and silhouettes of the last quick search for removable objects.
+        outline_cache: Mutex<Option<(String, Vec<Vec<f32>>)>>,
         detr_cache: Mutex<Option<CachedDetrResult>>,
         modnet_cache: Mutex<Option<CachedModnetResult>>,
     }
 
     impl OnnxRuntimePool {
         pub fn new(models_dir: PathBuf) -> Self {
-            let env = ort::init()
-                .with_name("MaraLensLocalAI")
-                .with_telemetry(false)
-                .build()
-                .ok();
+            // ONNX Runtime allows one environment per process: a second one would be left without AI.
+            static ENVIRONMENT: OnceLock<Option<Environment>> = OnceLock::new();
+            let env = ENVIRONMENT
+                .get_or_init(|| {
+                    ort::init()
+                        .with_name("MaraLensLocalAI")
+                        .with_telemetry(false)
+                        .build()
+                        .ok()
+                })
+                .clone();
             Self {
                 models_dir,
                 env,
@@ -136,7 +178,9 @@ mod onnx_impl {
                 modnet: Mutex::new(None),
                 sam_enc: Mutex::new(None),
                 sam_dec: Mutex::new(None),
+                lama: Mutex::new(None),
                 sam_cache: Mutex::new(None),
+                outline_cache: Mutex::new(None),
                 detr_cache: Mutex::new(None),
                 modnet_cache: Mutex::new(None),
             }
@@ -146,7 +190,7 @@ mod onnx_impl {
             let has_detr = self.models_dir.join("detr_panoptic.onnx").is_file();
             let has_modnet = self.models_dir.join("modnet_portrait.onnx").is_file();
             let has_sam = self.models_dir.join("mobilesam_encoder.onnx").is_file()
-                && self.models_dir.join("mobilesam_decoder.onnx").is_file();
+                && self.models_dir.join(SAM_DECODER_FILE).is_file();
             let provider = self
                 .provider_label
                 .lock()
@@ -157,6 +201,7 @@ mod onnx_impl {
                 has_detr,
                 has_modnet,
                 has_sam,
+                has_inpaint: self.models_dir.join(LAMA_FILE).is_file(),
                 execution_provider: provider,
                 models_dir: self.models_dir.to_string_lossy().to_string(),
             }
@@ -176,16 +221,34 @@ mod onnx_impl {
                 .map(|n| n.get().clamp(2, 8))
                 .unwrap_or(4);
 
+            // LaMa's weights are only stored compressed: unpacked once here, it runs at full speed.
+            let builder = || -> ort::Result<ort::session::builder::SessionBuilder> {
+                let b = Session::builder(env)?.with_optimization_level(GraphOptimizationLevel::Level3)?;
+                Ok(match file_name {
+                    LAMA_FILE => b.with_quant_qdq(false)?,
+                    // With sizes known in advance the graph is compiled once, not for every photo shape.
+                    SAM_ENCODER_FILE => b
+                        .with_dimension_override("image_height", SAM_SIDE as i64)?
+                        .with_dimension_override("image_width", SAM_SIDE as i64)?,
+                    // Small and run once per object: it gains nothing from keeping memory reserved.
+                    SAM_DECODER_FILE => b.with_execution_providers([ort::ep::CPU::default()
+                        .with_arena_allocator(false)
+                        .build()])?,
+                    _ => b,
+                })
+            };
+
             // Try DirectML GPU first for FP32 models on Windows (accelerated on RTX 2050 / DirectX 12!)
             #[cfg(windows)]
             if prefer_directml {
                 use ort::ep::directml::PerformancePreference;
                 use ort::ep::DirectML;
                 let dml_attempt = (|| -> ort::Result<Session> {
-                    let s = Session::builder(env)?
-                        .with_optimization_level(GraphOptimizationLevel::Level3)?
+                    let s = builder()?
                         .with_parallel_execution(false)?
                         .with_memory_pattern(false)?
+                        // Graphics memory goes back after each use: ~500 MB per model for ~4 % more time.
+                        .with_config_entry("ep.dml.disable_memory_arena", "1")?
                         .with_execution_providers([DirectML::default()
                             .with_performance_preference(PerformancePreference::HighPerformance)
                             .build()])?
@@ -202,8 +265,7 @@ mod onnx_impl {
 
             let _ = prefer_directml;
             let cpu_sess = (|| -> ort::Result<Session> {
-                let s = Session::builder(env)?
-                    .with_optimization_level(GraphOptimizationLevel::Level3)?
+                let s = builder()?
                     .with_intra_threads(threads)?
                     .commit_from_file(&path)?;
                 Ok(s)
@@ -352,8 +414,12 @@ mod onnx_impl {
             let pm_tensor = Tensor::from_array(([1usize, pm_h, pm_w], mask_in))
                 .map_err(|e| format!("DETR tensor pixel_mask: {}", e))?;
 
+            let options = releasing_memory()?;
             let outputs = session
-                .run(ort::inputs!["pixel_values" => pv_tensor, "pixel_mask" => pm_tensor])
+                .run_with_options(
+                    ort::inputs!["pixel_values" => pv_tensor, "pixel_mask" => pm_tensor],
+                    &options,
+                )
                 .map_err(|e| format!("DETR inference error: {}", e))?;
 
             let (logits_shape, logits) = outputs["logits"]
@@ -620,19 +686,39 @@ mod onnx_impl {
                 }
             }
 
+            let cached = self.encode_for_sam(photo_key, img)?;
+            *self.sam_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(cached.clone());
+            Ok(cached)
+        }
+
+        fn encode_for_sam(
+            &self,
+            photo_key: &str,
+            img: &LinearImage,
+        ) -> Result<CachedSamEmbedding, String> {
+            // The model places everything on a 1024 px canvas, so the long side must measure exactly
+            // that: a smaller photo left as it is gives silhouettes shifted away from the object.
+            let scale = SAM_SIDE as f32 / img.width.max(img.height).max(1) as f32;
+            let side = |len: u32| ((len as f32 * scale).round() as usize).clamp(16, SAM_SIDE);
+            let (ew, eh) = (side(img.width), side(img.height));
+
             let mut sess_guard = self.sam_enc.lock().unwrap_or_else(|e| e.into_inner());
             if sess_guard.is_none() {
-                *sess_guard = Some(self.build_session("mobilesam_encoder.onnx", true)?);
+                *sess_guard = Some(self.build_session(SAM_ENCODER_FILE, true)?);
             }
             let session = sess_guard.as_mut().unwrap();
 
-            // Scale long side to <= 1024 for exact MobileSAM encoder fidelity
-            let (ew, eh) = fit_dims_max(img.width, img.height, 1024);
             let srgb01 = linear_to_srgb_resized(img, ew, eh);
-            // Acly/MobileSAM encoder expects HWC [eh, ew, 3] in [0..255]
-            let hwc255: Vec<f32> = srgb01.par_iter().map(|&v| (v * 255.0).clamp(0.0, 255.0)).collect();
+            // Interleaved 0..=255. The rest of the canvas gets the mean colour the model subtracts,
+            // exactly like the zero padding it would add by itself.
+            let mut canvas = [123.675_f32, 116.28, 103.53].repeat(SAM_SIDE * SAM_SIDE);
+            for (row, src) in canvas.chunks_exact_mut(SAM_SIDE * 3).zip(srgb01.chunks_exact(ew * 3)) {
+                for (slot, &v) in row.iter_mut().zip(src) {
+                    *slot = (v * 255.0).clamp(0.0, 255.0);
+                }
+            }
 
-            let inp = Tensor::from_array(([eh, ew, 3usize], hwc255))
+            let inp = Tensor::from_array(([SAM_SIDE, SAM_SIDE, 3usize], canvas))
                 .map_err(|e| format!("SAM encoder input: {}", e))?;
             let outputs = session
                 .run(ort::inputs!["input_image" => inp])
@@ -641,14 +727,12 @@ mod onnx_impl {
                 .try_extract_tensor::<f32>()
                 .map_err(|e| format!("SAM embeddings extract: {}", e))?;
 
-            let cached = CachedSamEmbedding {
+            Ok(CachedSamEmbedding {
                 photo_key: photo_key.to_string(),
                 enc_w: ew as u32,
                 enc_h: eh as u32,
                 embedding: emb_slice.to_vec(),
-            };
-            *self.sam_cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(cached.clone());
-            Ok(cached)
+            })
         }
 
         /// Runs MobileSAM Multi-Mask Decoder (~15-35 ms!) on cached embeddings for points and/or box!
@@ -663,7 +747,7 @@ mod onnx_impl {
             let mut sess_guard = self.sam_dec.lock().unwrap_or_else(|e| e.into_inner());
             if sess_guard.is_none() {
                 // Decoder is tiny (~15 ms on CPU, avoids dynamic shape realloc on DirectML!)
-                *sess_guard = Some(self.build_session("mobilesam_decoder.onnx", false)?);
+                *sess_guard = Some(self.build_session(SAM_DECODER_FILE, false)?);
             }
             let session = sess_guard.as_mut().unwrap();
 
@@ -1340,6 +1424,217 @@ mod onnx_impl {
             })
         }
 
+        /// Loads LaMa ahead of its first use, which takes a few seconds.
+        pub fn warm_up_inpainting(&self) -> Result<(), String> {
+            let mut guard = self.lama.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                let mut session = self.build_session(LAMA_FILE, true)?;
+                // The first run compiles the GPU shaders.
+                let blank = vec![0.5_f32; MODEL_SIDE * MODEL_SIDE * 3];
+                let mut hole = vec![0u8; MODEL_SIDE * MODEL_SIDE];
+                hole[MODEL_SIDE * MODEL_SIDE / 2] = 1;
+                if run_lama(&mut session, &blank, &hole).is_err() {
+                    session = self.build_session(LAMA_FILE, false)?;
+                }
+                *guard = Some(session);
+            }
+            Ok(())
+        }
+
+        pub fn inpaint(&self, rgb: &[f32], hole: &[u8]) -> Result<Vec<f32>, String> {
+            self.warm_up_inpainting()?;
+            let mut guard = self.lama.lock().unwrap_or_else(|e| e.into_inner());
+            let first = run_lama(guard.as_mut().ok_or("LaMa no disponible")?, rgb, hole);
+            if first.is_ok() {
+                return first;
+            }
+            // The graphics card can run out of memory or be reset: finish the job on the CPU.
+            let mut session = self.build_session(LAMA_FILE, false)?;
+            let second = run_lama(&mut session, rgb, hole);
+            *guard = Some(session);
+            second
+        }
+
+        /// Silhouette of a small object, looking at it up close: at the scale of the whole photo it
+        /// would be just a few pixels wide. `coarse` is the silhouette found at that scale; when the user
+        /// drew a box around the object, `boxed` says where it is instead.
+        fn zoom_in(
+            &self,
+            img: &LinearImage,
+            coarse: &[f32],
+            cw: usize,
+            ch: usize,
+            point: Option<(f32, f32)>,
+            boxed: Option<[f32; 4]>,
+        ) -> Option<ZoomedMask> {
+            const OUT: usize = 512;
+            let bbox = boxed.or_else(|| mask_bounding_box(coarse, cw, ch))?;
+            let (iw, ih) = (img.width as f32, img.height as f32);
+            let size = ((bbox[2] - bbox[0]) * iw).max((bbox[3] - bbox[1]) * ih);
+            if size > iw.max(ih) * 0.4 {
+                return None;
+            }
+            let side = (size * 2.0).max(iw.max(ih) * 0.12).min(iw.min(ih)).floor();
+            let place = |lo: f32, hi: f32, len: f32| ((lo + hi) * 0.5 * len - side * 0.5).clamp(0.0, len - side).floor();
+            let (x0, y0) = (place(bbox[0], bbox[2], iw), place(bbox[1], bbox[3], ih));
+            let crop = crop_square(img, x0 as usize, y0 as usize, side as usize);
+
+            let emb = self.encode_for_sam("", &crop).ok()?;
+            let to_crop = |x: f32, y: f32| ((x * iw - x0) / side, (y * ih - y0) / side);
+            let (ax, ay) = to_crop(bbox[0], bbox[1]);
+            let (bx, by) = to_crop(bbox[2], bbox[3]);
+            let rect = ZoomedRect { x: x0 / iw, y: y0 / ih, w: side / iw, h: side / ih };
+            let near: Vec<f32> = (0..OUT * OUT)
+                .map(|i| {
+                    let u = rect.x + ((i % OUT) as f32 + 0.5) / OUT as f32 * rect.w;
+                    let v = rect.y + ((i / OUT) as f32 + 0.5) / OUT as f32 * rect.h;
+                    coarse[((v * ch as f32) as usize).min(ch - 1) * cw + ((u * cw as f32) as usize).min(cw - 1)]
+                })
+                .collect();
+            let points: Vec<SamPointPrompt> = match (boxed, point) {
+                // The middle of a box can be background: the gap of a bicycle, between the legs...
+                (Some(_), _) => Vec::new(),
+                (None, Some((x, y))) => vec![to_crop(x, y)],
+                (None, None) => vec![find_mask_interior_anchor(&near, OUT, OUT, [ax, ay, bx, by])],
+            }
+            .into_iter()
+            .map(|(x, y)| SamPointPrompt { x, y, positive: true })
+            .collect();
+            let pad = if boxed.is_some() { 0.0 } else { 0.02 };
+            let (mask, _) = self
+                .decode_sam_prompt(
+                    &emb,
+                    Some([ax - pad, ay - pad, bx + pad, by + pad].map(|v| v.clamp(0.0, 1.0))),
+                    &points,
+                    OUT,
+                    OUT,
+                )
+                .ok()?;
+            if boxed.is_some() {
+                return mask.iter().any(|&a| a > 0.5).then_some(ZoomedMask { rect, side: OUT, alpha: mask });
+            }
+            // Only trust the close-up when it is clearly the same object.
+            let (mut both, mut either) = (0usize, 0usize);
+            for (a, b) in mask.iter().zip(&near) {
+                let (a, b) = (*a > 0.5, *b > 0.45);
+                both += (a && b) as usize;
+                either += (a || b) as usize;
+            }
+            (both as f32 > either as f32 * 0.6).then_some(ZoomedMask { rect, side: OUT, alpha: mask })
+        }
+
+        /// Object under a click, or inside a box centred there when it has a size, ready to be erased.
+        pub fn select_removable(
+            &self,
+            photo_key: &str,
+            img: &LinearImage,
+            x: f32,
+            y: f32,
+            box_w: f32,
+            box_h: f32,
+        ) -> Result<BinaryMask, String> {
+            let (w, h) = fit_dims_max(img.width, img.height, 512);
+            let boxed = (box_w > 0.0 && box_h > 0.0).then(|| {
+                [x - box_w * 0.5, y - box_h * 0.5, x + box_w * 0.5, y + box_h * 0.5].map(|v| v.clamp(0.0, 1.0))
+            });
+            let point = boxed.is_none().then_some((x, y));
+            if let Some(zoomed) = boxed.and_then(|_| self.zoom_in(img, &[0.0], 1, 1, None, boxed)) {
+                return Ok(removal_mask(img, &[0.0], 1, 1, Some(&zoomed), None));
+            }
+            let emb = self.ensure_sam_embedding(photo_key, img)?;
+            let prompt: Vec<SamPointPrompt> =
+                point.iter().map(|&(x, y)| SamPointPrompt { x, y, positive: true }).collect();
+            let (mask, _) = self.decode_sam_prompt(&emb, boxed, &prompt, w, h)?;
+            let coarse = guided_filter_refine(&linear_to_srgb_resized(img, w, h), &mask, w, h, 2, 0.003);
+            let zoomed = if boxed.is_none() { self.zoom_in(img, &coarse, w, h, point, None) } else { None };
+            Ok(removal_mask(img, &coarse, w, h, zoomed.as_ref(), point))
+        }
+
+        /// People, animals, vehicles and things that can be erased with one click.
+        pub fn detect_removable(
+            &self,
+            photo_key: &str,
+            img: &LinearImage,
+            detailed: bool,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<Vec<RemovableObject>, String> {
+            let (out_w, out_h) = fit_dims_max(img.width, img.height, 512);
+            let (instances, _) = self.run_detr(photo_key, img)?;
+            let things: Vec<&DetrInstance> = instances.iter().filter(|i| i.is_thing).collect();
+            if things.is_empty() {
+                return Ok(Vec::new());
+            }
+            let guide_srgb = linear_to_srgb_resized(img, out_w, out_h);
+            let sam_emb = self.ensure_sam_embedding(photo_key, img).ok();
+            // The quick search leaves its silhouettes ready for the detailed one that follows it.
+            let mut known = {
+                let mut cache = self.outline_cache.lock().unwrap_or_else(|e| e.into_inner());
+                cache.take().filter(|(key, all)| key == photo_key && all.len() == things.len())
+            }
+            .map(|(_, all)| all.into_iter());
+            let mut found = Vec::new();
+            for inst in things {
+                if cancelled() {
+                    return Err("Búsqueda cancelada".into());
+                }
+                let coarse = known.as_mut().and_then(Iterator::next).unwrap_or_else(|| {
+                    self.refine_instance_with_sam_and_modnet(
+                        inst, sam_emb.as_ref(), None, &guide_srgb, out_w, out_h, 0.0,
+                    )
+                });
+                let zoomed = if detailed { self.zoom_in(img, &coarse, out_w, out_h, None, None) } else { None };
+                found.push((inst, coarse, zoomed));
+            }
+            let masks: Vec<BinaryMask> = found
+                .par_iter()
+                .map(|(_, coarse, zoomed)| removal_mask(img, coarse, out_w, out_h, zoomed.as_ref(), None))
+                .collect();
+            if !detailed {
+                let outlines = found.iter().map(|(_, coarse, _)| coarse.clone()).collect();
+                *self.outline_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some((photo_key.to_string(), outlines));
+            }
+            let shadows: Vec<Vec<u8>> = (0..masks.len())
+                .into_par_iter()
+                .map(|i| {
+                    let others: Vec<&BinaryMask> =
+                        masks.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m).collect();
+                    cast_shadow(img, &masks[i], &others).map(|s| s.to_rle()).unwrap_or_default()
+                })
+                .collect();
+
+            let totals = found.iter().fold(std::collections::HashMap::new(), |mut m, (i, ..)| {
+                *m.entry(i.label_es.as_str()).or_insert(0usize) += 1;
+                m
+            });
+            let mut seen = std::collections::HashMap::new();
+            let mut objects = Vec::new();
+            for (((inst, ..), mask), shadow_rle) in found.iter().zip(&masks).zip(shadows) {
+                let coverage_pct = mask.coverage_pct();
+                if !(0.01..=85.0).contains(&coverage_pct) {
+                    continue;
+                }
+                let n = seen.entry(inst.label_es.as_str()).or_insert(0usize);
+                *n += 1;
+                objects.push(RemovableObject {
+                    id: format!("objeto_{}", objects.len() + 1),
+                    label: if totals[inst.label_es.as_str()] > 1 {
+                        format!("{} {}", inst.label_es, n)
+                    } else {
+                        inst.label_es.clone()
+                    },
+                    category: inst.category.clone(),
+                    confidence: inst.confidence,
+                    coverage_pct,
+                    width: mask.width as u16,
+                    height: mask.height as u16,
+                    mask_rle: mask.to_rle(),
+                    shadow_rle,
+                });
+            }
+            Ok(objects)
+        }
+
         /// Verifies whether a MODNet-only foreground matte (when DETR found 0 people) is plausibly
         /// an actual human portrait rather than a pet (cat/dog) or an empty beach/landscape.
         fn is_plausible_human_portrait_inner(
@@ -1428,6 +1723,103 @@ mod onnx_impl {
         }
     }
 
+    /// Where a close-up was taken, relative to the photo.
+    struct ZoomedRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    }
+
+    struct ZoomedMask {
+        rect: ZoomedRect,
+        side: usize,
+        alpha: Vec<f32>,
+    }
+
+    /// Final area to erase, at the resolution recipes store.
+    fn removal_mask(
+        img: &LinearImage,
+        coarse: &[f32],
+        cw: usize,
+        ch: usize,
+        zoomed: Option<&ZoomedMask>,
+        seed: Option<(f32, f32)>,
+    ) -> BinaryMask {
+        let scale = REMOVAL_MASK_LONG_EDGE as f32 / img.width.max(img.height) as f32;
+        let w = ((img.width as f32 * scale).round() as usize).max(1);
+        let h = ((img.height as f32 * scale).round() as usize).max(1);
+        let whole = alpha_f32_to_u8(&resize_alpha_bilinear(coarse, cw, ch, w, h));
+        let alpha = match zoomed {
+            None => whole,
+            Some(z) => {
+                let mut out = vec![0u8; w * h];
+                out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+                    let v = ((y as f32 + 0.5) / h as f32 - z.rect.y) / z.rect.h;
+                    if !(0.0..1.0).contains(&v) {
+                        return;
+                    }
+                    for (x, slot) in row.iter_mut().enumerate() {
+                        let u = ((x as f32 + 0.5) / w as f32 - z.rect.x) / z.rect.w;
+                        if (0.0..1.0).contains(&u) {
+                            let i = (v * z.side as f32) as usize * z.side + (u * z.side as f32) as usize;
+                            *slot = (z.alpha[i].clamp(0.0, 1.0) * 255.0) as u8;
+                        }
+                    }
+                });
+                // The close-up has the better outline, but it sometimes misses an arm or a wheel.
+                let solid = |alpha: &[u8]| BinaryMask {
+                    width: w,
+                    height: h,
+                    data: alpha.iter().map(|&a| (a >= 128) as u8).collect(),
+                };
+                let mut joined = solid(&out);
+                joined.add_solid_parts(&solid(&whole), 4.0);
+                for (slot, &j) in out.iter_mut().zip(&joined.data) {
+                    if j != 0 {
+                        *slot = 255;
+                    }
+                }
+                out
+            }
+        };
+        selection_from_alpha(&alpha, w, h, seed)
+    }
+
+    /// The runtime keeps the most memory it ever needed (4 GB for the detector) unless told otherwise.
+    /// Only for models that run on the CPU: with DirectML it silently corrupts the results.
+    fn releasing_memory() -> Result<RunOptions, String> {
+        let mut options = RunOptions::new().map_err(|e| e.to_string())?;
+        options
+            .set("memory.enable_memory_arena_shrinkage", "cpu:0")
+            .map_err(|e| e.to_string())?;
+        Ok(options)
+    }
+
+    fn run_lama(session: &mut Session, rgb: &[f32], hole: &[u8]) -> Result<Vec<f32>, String> {
+        const N: usize = MODEL_SIDE * MODEL_SIDE;
+        let mut image = vec![0.0_f32; N * 3];
+        for (i, px) in rgb.chunks_exact(3).enumerate() {
+            for c in 0..3 {
+                image[c * N + i] = px[c];
+            }
+        }
+        let mask: Vec<f32> = hole.iter().map(|&h| (h != 0) as u8 as f32).collect();
+        let image = Tensor::from_array(([1usize, 3, MODEL_SIDE, MODEL_SIDE], image)).map_err(|e| e.to_string())?;
+        let mask = Tensor::from_array(([1usize, 1, MODEL_SIDE, MODEL_SIDE], mask)).map_err(|e| e.to_string())?;
+        let outputs = session
+            .run(ort::inputs!["image" => image, "mask" => mask])
+            .map_err(|e| format!("LaMa: {e}"))?;
+        let (_, planes) = outputs["output"]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| format!("LaMa: {e}"))?;
+        // A failing graphics driver may return garbage instead of an error.
+        if planes.len() != N * 3 || planes.iter().any(|v| !v.is_finite()) {
+            return Err("LaMa devolvió un resultado inválido".into());
+        }
+        Ok((0..N).flat_map(|i| [0, 1, 2].map(|c| planes[c * N + i] / 255.0)).collect())
+    }
+
     fn is_plausible_human_portrait(
         mod_alpha: &[f32],
         guide_srgb: &[f32],
@@ -1444,6 +1836,69 @@ mod onnx_impl {
             detr_instances,
             max_person_conf,
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::decode::ImageFormatKind;
+
+        /// Wrong settings for the graphics card do not fail, they return other numbers: the same
+        /// networks on the CPU say what the right ones are.
+        #[test]
+        fn the_graphics_card_gives_the_same_results_as_the_cpu() {
+            let gpu = OnnxRuntimePool::new(discover_models_dir());
+            let cpu = OnnxRuntimePool::new(discover_models_dir());
+            *cpu.sam_enc.lock().unwrap() = Some(cpu.build_session(SAM_ENCODER_FILE, false).unwrap());
+            *cpu.modnet.lock().unwrap() = Some(cpu.build_session("modnet_portrait.onnx", false).unwrap());
+            *cpu.lama.lock().unwrap() = Some(cpu.build_session(LAMA_FILE, false).unwrap());
+
+            let same = |name: &str, a: &[f32], b: &[f32]| {
+                assert_eq!(a.len(), b.len(), "{name}");
+                let worst = a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+                // Normally they differ by a few millionths.
+                assert!(worst < 0.001, "{name}: GPU and CPU differ by {worst}");
+            };
+            let metadata: crate::decode::DecodedMetadata = serde_json::from_value(serde_json::json!({
+                "format": ImageFormatKind::Png, "width": 640, "height": 480, "exif_orientation": 1,
+                "captured_at": null, "has_alpha": false, "icc_profile_name": null,
+                "assumed_srgb_warning": false, "is_raw": false, "camera_model": null,
+                "camera_wb_kelvin_hint": null,
+            }))
+            .unwrap();
+            let side = MODEL_SIDE;
+            let hole: Vec<u8> = (0..side * side)
+                .map(|i| ((200..320).contains(&(i % side)) && (180..330).contains(&(i / side))) as u8)
+                .collect();
+            // Repeated: the first use of a network and the next ones do not get the same memory.
+            for round in 0..2 {
+                let key = round.to_string();
+                let (w, h) = (640u32, 480u32);
+                let rgb: Vec<f32> = (0..w * h)
+                    .flat_map(|i| {
+                        let (x, y) = ((i % w) as f32, (i / w) as f32);
+                        let wave = ((x * 0.07 + round as f32).sin() * (y * 0.05).cos()) * 0.2 + 0.4;
+                        let inside = (x - 190.0).hypot(y - 250.0) < 100.0;
+                        if inside { [0.6, wave * 0.2, 0.05] } else { [wave, 0.4, 0.8 - wave] }
+                    })
+                    .collect();
+                let image = LinearImage::from_rgb_f32(w, h, rgb, metadata.clone());
+                same(
+                    "mobilesam_encoder",
+                    &gpu.encode_for_sam(&key, &image).unwrap().embedding,
+                    &cpu.encode_for_sam(&key, &image).unwrap().embedding,
+                );
+                same(
+                    "modnet_portrait",
+                    &gpu.run_modnet(&key, &image).unwrap().2,
+                    &cpu.run_modnet(&key, &image).unwrap().2,
+                );
+                let grain: Vec<f32> = (0..side * side * 3)
+                    .map(|i| 0.3 + ((i * 7919 + round) % 1000) as f32 * 0.0003)
+                    .collect();
+                same("lama_inpaint", &gpu.inpaint(&grain, &hole).unwrap(), &cpu.inpaint(&grain, &hole).unwrap());
+            }
+        }
     }
 }
 
@@ -1482,6 +1937,7 @@ impl AiSegmentationEngine {
                 has_detr: false,
                 has_modnet: false,
                 has_sam: false,
+                has_inpaint: false,
                 execution_provider: "Respaldo CV clásico".into(),
                 models_dir: self.models_dir.to_string_lossy().to_string(),
             }
@@ -1641,6 +2097,66 @@ impl AiSegmentationEngine {
         let _ = (photo_key, extra_points);
         cv_detect_object_at(img, seed_x, seed_y, box_w, box_h, sensitivity, feather)
     }
+
+    /// Things in the photo that can be erased with one click (empty without the AI models).
+    /// Without `detailed`, small objects are not looked at up close: sooner, but less precise.
+    pub fn detect_removable(
+        &self,
+        photo_key: &str,
+        img: &LinearImage,
+        detailed: bool,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<RemovableObject>, String> {
+        #[cfg(feature = "ai-onnx")]
+        {
+            self.pool.detect_removable(photo_key, img, detailed, cancelled)
+        }
+        #[cfg(not(feature = "ai-onnx"))]
+        {
+            let _ = (photo_key, img, detailed, cancelled);
+            Ok(Vec::new())
+        }
+    }
+
+    /// Object under a click (or inside a dragged box) as an area to erase.
+    pub fn select_removable(
+        &self,
+        photo_key: &str,
+        img: &LinearImage,
+        x: f32,
+        y: f32,
+        box_w: f32,
+        box_h: f32,
+    ) -> BinaryMask {
+        #[cfg(feature = "ai-onnx")]
+        if let Ok(mask) = self.pool.select_removable(photo_key, img, x, y, box_w, box_h) {
+            return mask;
+        }
+        let _ = photo_key;
+        let det = cv_detect_object_at(img, x, y, box_w, box_h, 50.0, 0.0);
+        selection_from_alpha(&det.alpha, det.width as usize, det.height as usize, Some((x, y)))
+    }
+
+    /// Whether objects are erased with AI or with the simple fallback.
+    pub fn has_inpainting(&self) -> bool {
+        self.status().has_inpaint
+    }
+
+    /// Loads the removal model in advance so the first object does not have to wait for it.
+    pub fn warm_up_inpainting(&self) {
+        #[cfg(feature = "ai-onnx")]
+        let _ = self.pool.warm_up_inpainting();
+    }
+}
+
+impl Inpainter for AiSegmentationEngine {
+    fn inpaint(&self, rgb: &[f32], hole: &[u8]) -> Option<Vec<f32>> {
+        #[cfg(feature = "ai-onnx")]
+        if let Ok(fill) = self.pool.inpaint(rgb, hole) {
+            return Some(fill);
+        }
+        SmoothInpainter.inpaint(rgb, hole)
+    }
 }
 
 /// Searches standard local installation & development locations for the bundled ONNX models.
@@ -1772,6 +2288,18 @@ fn linear_to_srgb_resized(img: &LinearImage, dw: usize, dh: usize) -> Vec<f32> {
         }
     });
     out
+}
+
+/// Copy of a square area of the photo.
+#[cfg(feature = "ai-onnx")]
+fn crop_square(img: &LinearImage, x: usize, y: usize, side: usize) -> LinearImage {
+    let stride = img.width as usize * 3;
+    let mut rgb = Vec::with_capacity(side * side * 3);
+    for row in y..y + side {
+        let at = row * stride + x * 3;
+        rgb.extend_from_slice(&img.rgb[at..at + side * 3]);
+    }
+    LinearImage::from_rgb_f32(side as u32, side as u32, rgb, img.metadata.clone())
 }
 
 fn resize_alpha_bilinear(src: &[f32], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<f32> {

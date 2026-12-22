@@ -1,4 +1,4 @@
-# Guía de Uso — MaraLens v1.1
+# Guía de Uso — MaraLens v1.2
 
 Bienvenido a **MaraLens**, un editor fotográfico no destructivo, 100 % local y de código abierto (`GPL-3.0`) para **Windows 11 x64**. Esta guía explica cómo instalarlo, organizar tu biblioteca, revelar tus fotografías con perfiles de cámara y máscaras con IA local, y exportar resultados seguros sin alterar jamás tus archivos originales.
 
@@ -57,6 +57,8 @@ MaraLens funciona como un catálogo referenciado en SQLite: **nunca modifica, mu
 | `W` | Activar/desactivar **Cuentagotas gris** de Balance de Blancos |
 | `R` | Abrir/cerrar herramienta de **Recorte y rotación** |
 | `M` | Abrir/cerrar **Estudio de Máscaras** |
+| `B` | Abrir/cerrar **Eliminar objetos** |
+| `Intro` *(en Borrar)* | Eliminar lo seleccionado |
 | `O` *(en Máscaras)* | Mostrar/ocultar superposición roja de la máscara activa |
 | `Ctrl + Z` / `Ctrl + Y` | Deshacer / Rehacer paso del historial |
 | `F6` / `F7` / `F8` | Ocultar o mostrar Tira inferior (`F6`), Panel izquierdo (`F7`) y Panel derecho (`F8`) |
@@ -109,7 +111,29 @@ Presiona `M` o abre la pestaña **Máscaras** en el panel derecho para editar zo
 
 ---
 
-## 6. Ajustes Preestablecidos, Lotes y Exportación Segura
+## 6. Eliminar Objetos (`B`)
+
+Presiona `B` o abre la pestaña **Borrar** en el panel derecho. Todo ocurre en tu computadora: no se envía ninguna foto a internet.
+
+1. **Elige qué quitar.** Puedes combinar estas formas:
+   - **Detección automática:** al abrir la pestaña, MaraLens busca personas, animales, vehículos y objetos. Márcalos en la lista o haz clic sobre ellos en la foto.
+   - **Clic o recuadro:** con la herramienta **Objeto**, haz clic en cualquier otra cosa o enciérrala en un recuadro.
+   - **A mano:** pinta la zona con el **Pincel** y corrige con el **Borrador**. Sirve para cables, manchas, basura o reflejos.
+2. **Ajusta la selección**, que se ve en rojo. **Ampliar** y **Reducir** mueven su borde, y `Ctrl + Z` deshace el último cambio. Con **Incluir la sombra del objeto** se marca también su sombra.
+3. **Pulsa «Eliminar lo seleccionado»** o la tecla `Intro`.
+
+Consejos:
+
+- Marca el objeto **completo, con su sombra**. Si queda un trozo fuera, el relleno intentará continuarlo.
+- Si varios objetos se tapan entre sí, selecciónalos juntos y elimínalos de una vez.
+- Si algo no quedó bien, vuelve a pintar encima y elimina otra vez.
+- Funciona mejor sobre fondos como cielo, pasto, calle, agua o paredes. Un hueco enorme o un fondo con letras o rostros es más difícil.
+
+En **Eliminados** puedes volver a mostrar cada objeto o restaurarlo cuando quieras, aunque hayas cerrado el programa. La primera eliminación después de abrir la aplicación tarda unos segundos más, mientras se carga el modelo.
+
+---
+
+## 7. Ajustes Preestablecidos, Lotes y Exportación Segura
 
 - **Ajustes preestablecidos (Presets JSON):** guarda tu estilo desde el panel izquierdo y compártelo como archivo `.json` versionado (nunca incluye rutas locales ni GPS).
 - **Sincronización por lotes:** selecciona varias fotos en Biblioteca o en la tira inferior (`Ctrl+clic` o `Shift+clic`), pulsa **Sincronizar…**, marca solo los grupos de ajustes que quieras copiar y revisa el resumen. Si cambias de opinión, un solo `Ctrl+Z` revierte todo el lote de forma atómica.
@@ -120,7 +144,7 @@ Presiona `M` o abre la pestaña **Máscaras** en el panel derecho para editar zo
 
 ---
 
-## 7. Preferencias, Rendimiento y Diagnóstico
+## 8. Preferencias, Rendimiento y Diagnóstico
 
 Abre el icono de **Preferencias (⚙)** en la barra superior para:
 - **Activar o desactivar la aceleración GPU (`wgpu`):** útil para comprobar paridad o trabajar en equipos sin soporte gráfico.

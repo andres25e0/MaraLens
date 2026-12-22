@@ -3,6 +3,7 @@ import {
   Copy,
   Crop,
   Crosshair,
+  Eraser,
   Heart,
   Layers,
   Link2Off,
@@ -32,7 +33,9 @@ import {
   type CropCorner,
 } from "../utils/geometry";
 import { useEvent } from "../utils/hooks";
+import type { RemovalController } from "../utils/useRemoval";
 import type { BrushToolConfig } from "./MasksPanel";
+import { RemovalOverlay } from "./RemovalOverlay";
 
 type MaskHandle = "rad_center" | "rad_rx" | "rad_ry" | "rad_rotate" | "lin_start" | "lin_end";
 
@@ -76,6 +79,8 @@ interface ViewportCanvasProps {
   activeMask: MaskLayer | null;
   objectPickActive: boolean;
   brushConfig: BrushToolConfig;
+  /** Object removal, while its panel is open. */
+  removal: RemovalController | null;
   zoomMode: "fit" | "100" | "custom";
   zoomScale: number;
   pan: { x: number; y: number };
@@ -93,6 +98,7 @@ interface ViewportCanvasProps {
   onAppendBrushStroke: (stroke: BrushStroke) => void;
   onToggleCropMode: () => void;
   onToggleMasksTab: () => void;
+  onToggleRemovalTab: () => void;
   onToggleEyedropper: () => void;
   onRotate90: () => void;
   onSetStars: (stars: number) => void;
@@ -119,6 +125,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
   activeMask,
   objectPickActive,
   brushConfig,
+  removal,
   zoomMode,
   zoomScale,
   pan,
@@ -132,6 +139,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
   onAppendBrushStroke,
   onToggleCropMode,
   onToggleMasksTab,
+  onToggleRemovalTab,
   onToggleEyedropper,
   onRotate90,
   onSetStars,
@@ -356,6 +364,13 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
       activeMask.kind.type === "auto_object" ||
       activeMask.kind.type === "auto_layer");
 
+  const canRemove =
+    removal !== null && !removal.removing && !eyedropperActive && !spaceDown && beforeAfterMode === "off";
+  const removalBrush = canRemove && removal.tool !== "object";
+  const showsBrush = canBrushNow || removalBrush;
+  const brushRadius = removalBrush ? removal.brushRadius : brushConfig.radius;
+  const brushErases = removalBrush ? removal.tool === "eraser" : brushConfig.erase;
+
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!liveFrame) return;
 
@@ -379,11 +394,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
     if (eyedropperActive) {
       // 2. Eyedropper click sampling (RF20)
       onSampleEyedropper(pt[0], pt[1]);
-    } else if (masksTabActive && objectPickActive) {
+    } else if ((masksTabActive && objectPickActive) || (canRemove && !removalBrush)) {
       // 3. Automatic Object Detection Click / Drag Box!
       e.currentTarget.setPointerCapture(e.pointerId);
       setObjBoxDrag({ x0: pt[0], y0: pt[1], x1: pt[0], y1: pt[1] });
-    } else if (canBrushNow) {
+    } else if (showsBrush) {
       // 4. Freehand Mask Brush / Refine Brush painting!
       e.currentTarget.setPointerCapture(e.pointerId);
       setBrushStrokePoints([pt]);
@@ -416,10 +431,16 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const normPt = clientToImageNorm(e.clientX, e.clientY);
-    if (normPt && canBrushNow) {
+    if (normPt && showsBrush) {
       setCursorNorm({ x: normPt[0], y: normPt[1] });
     } else if (cursorNorm) {
       setCursorNorm(null);
+    }
+    if (removal) {
+      const free = canRemove && !removalBrush && !objBoxDrag && !panDrag && isOverImage(e.clientX, e.clientY);
+      const over =
+        free && normPt ? removal.objectAt(...photoMapper.viewportToPhoto(normPt[0], normPt[1])) : null;
+      removal.setHoveredId(over?.id ?? null);
     }
 
     if (panDrag) {
@@ -442,7 +463,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
 
     if (brushStrokePoints && normPt) {
       const last = brushStrokePoints[brushStrokePoints.length - 1];
-      const spacing = Math.min(0.008, brushConfig.radius * 0.3);
+      const spacing = Math.min(0.008, brushRadius * 0.3);
       if (Math.hypot(normPt[0] - last[0], normPt[1] - last[1]) > spacing) {
         setBrushStrokePoints([...brushStrokePoints, normPt]);
       }
@@ -538,6 +559,12 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
       const maxX = Math.min(1, Math.max(...corners.map((c) => c[0])));
       const minY = Math.max(0, Math.min(...corners.map((c) => c[1])));
       const maxY = Math.min(1, Math.max(...corners.map((c) => c[1])));
+      if (removal) {
+        const dragged = Math.max(Math.abs(box.x1 - box.x0) * dispW, Math.abs(box.y1 - box.y0) * dispH) > 8;
+        if (dragged) void removal.pick((minX + maxX) / 2, (minY + maxY) / 2, maxX - minX, maxY - minY);
+        else removal.click(...photoMapper.viewportToPhoto(box.x0, box.y0));
+        return;
+      }
       // Single click sends small box (< 0.14 => point prompt in SAM); dragged box sends exact photo-space bbox!
       onDetectObjectBox(
         (minX + maxX) * 0.5,
@@ -546,7 +573,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
         Math.max(0.08, maxY - minY)
       );
     }
-    if (brushStrokePoints && brushStrokePoints.length > 0) {
+    if (removal && brushStrokePoints) {
+      setBrushStrokePoints(null);
+      removal.paint(brushStrokePoints.map(([u, v]) => photoMapper.viewportToPhoto(u, v)));
+    } else if (brushStrokePoints && brushStrokePoints.length > 0) {
       const pts: [number, number][] =
         activeMask?.photo_space === true
           ? brushStrokePoints.map(([u, v]) => photoMapper.viewportToPhoto(u, v))
@@ -591,17 +621,19 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
     ? "grabbing"
     : spaceDown
       ? "grab"
-      : eyedropperActive || objectPickActive
-        ? "crosshair"
-        : canBrushNow
+      : eyedropperActive || objectPickActive || (canRemove && !removalBrush)
+        ? removal?.hoveredId
+          ? "pointer"
+          : "crosshair"
+        : showsBrush
           ? "none"
           : "default";
 
   // The engine measures the brush against the long edge of the whole photo, not of the cropped view.
   const brushDiaPx =
-    activeMask?.photo_space === true
-      ? brushConfig.radius * 2 * Math.max(photoMapper.baseW, photoMapper.baseH) * (dispW / photoMapper.outW)
-      : brushConfig.radius * 2 * Math.max(dispW, dispH);
+    removalBrush || activeMask?.photo_space === true
+      ? brushRadius * 2 * Math.max(photoMapper.baseW, photoMapper.baseH) * (dispW / photoMapper.outW)
+      : brushRadius * 2 * Math.max(dispW, dispH);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
@@ -613,7 +645,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
         onPointerMove={handleStagePointerMove}
         onPointerUp={handleStagePointerUp}
         onPointerCancel={handleStagePointerCancel}
-        onPointerLeave={() => setCursorNorm(null)}
+        onPointerLeave={() => {
+          setCursorNorm(null);
+          removal?.setHoveredId(null);
+        }}
         aria-label="Visor de fotografía"
       >
         {/* Contextual banners */}
@@ -653,6 +688,23 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
             {brushConfig.erase
               ? "Pincel borrador activo — arrastra sobre la foto para restar de la máscara"
               : "Pincel activo — arrastra sobre la foto para añadir a la máscara"}
+          </div>
+        )}
+
+        {removal && liveFrame && beforeAfterMode === "off" && !eyedropperActive && (
+          <div className="ml-overlay-banner" role="status">
+            <Eraser size={13} color="var(--accent)" />
+            {removal.removing
+              ? "Eliminando…"
+              : removal.selecting
+                ? "Reconociendo el objeto…"
+                : removal.selection
+                  ? "Intro: eliminar lo marcado · Esc: quitar la selección"
+                  : removal.tool === "object"
+                    ? "Haz clic en lo que quieras eliminar o enciérralo en un recuadro"
+                    : removal.tool === "brush"
+                      ? "Pinta sobre lo que quieras eliminar"
+                      : "Todavía no hay nada seleccionado que borrar"}
           </div>
         )}
 
@@ -757,6 +809,20 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
               />
             )}
 
+            {removal && beforeAfterMode === "off" && (
+              <RemovalOverlay
+                mapper={photoMapper}
+                dispW={dispW}
+                dispH={dispH}
+                selection={removal.selection}
+                objects={removal.objects}
+                showObjects={removal.tool === "object" && !removal.removing}
+                selectedIds={removal.selectedIds}
+                hoveredId={removal.hoveredId}
+                working={removal.removing}
+              />
+            )}
+
             {/* Live Object Selection Box */}
             {objBoxDrag && (
               <div
@@ -782,7 +848,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
               >
                 <polyline
                   fill="none"
-                  stroke={brushConfig.erase ? "rgba(82,164,255,0.75)" : "rgba(235,60,60,0.65)"}
+                  stroke={brushErases ? "rgba(82,164,255,0.75)" : "rgba(235,60,60,0.65)"}
                   strokeWidth={brushDiaPx}
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -791,7 +857,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
               </svg>
             )}
 
-            {canBrushNow && cursorNorm && (
+            {showsBrush && cursorNorm && (
               <div
                 style={{
                   position: "absolute",
@@ -801,7 +867,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
                   height: Math.max(10, brushDiaPx),
                   transform: "translate(-50%, -50%)",
                   borderRadius: "50%",
-                  border: `1.5px solid ${brushConfig.erase ? "#7cc0ff" : "#ffffff"}`,
+                  border: `1.5px solid ${brushErases ? "#7cc0ff" : "#ffffff"}`,
                   boxShadow: "0 0 0 1px rgba(0,0,0,0.7)",
                   pointerEvents: "none",
                 }}
@@ -1124,6 +1190,16 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
             aria-label="Máscaras"
           >
             <Layers size={15} />
+          </button>
+          <button
+            type="button"
+            className={`ml-icon-btn ${removal ? "active" : ""}`}
+            disabled={!activePhoto}
+            onClick={onToggleRemovalTab}
+            title="Eliminar objetos (B)"
+            aria-label="Eliminar objetos"
+          >
+            <Eraser size={15} />
           </button>
           <button
             type="button"

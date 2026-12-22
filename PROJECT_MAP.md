@@ -33,7 +33,7 @@ flowchart TD
         PIPE["pipeline.rs (Motor lineal f32 CPU Rayon, Curvas Fritsch-Carlson, Detalle por bloques)"]
         GPU["gpu.rs (Compute Shader WGSL residente en VRAM + Histograma atómico GPU)"]
         MSK["masks.rs (Evaluación de máscaras photo-space, pincel, caché LRU de alfa)"]
-        AI["ai_segmentation.rs (ONNX Runtime DirectML/CPU: DETR-Panoptic + MobileSAM + MODNet)"]
+        AI["ai_segmentation.rs (ONNX Runtime DirectML/CPU: DETR-Panoptic + MobileSAM + MODNet + LaMa)"]
         CV["segmentation.rs (Respaldo CV clásico + Auto-Tono)"]
         CAT["catalog.rs (Catálogo SQLite WAL atómico, historial, presets, lotes, respaldos)"]
         EXP["export.rs (Exportación atómica JPEG/TIFF-16/PNG-8 sin GPS, sin sobrescribir originales)"]
@@ -120,6 +120,7 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [pipeline.rs](crates/maralens-engine/src/pipeline.rs) | Evaluador de píxeles en CPU (`PreparedPixelParams`), interpolador de curvas `CurveLut` (Fritsch-Carlson), Claridad, reducción de ruido/enfoque por bloques con halo sin costuras e histograma RGB de 256 bins. |
 | [gpu.rs](crates/maralens-engine/src/gpu.rs) | Compute Shader WGSL (`wgpu`) residente en VRAM (`ResidentGpuSlot`) con paridad exacta frente a CPU (incluye Perfil de Cámara, Calibración, HSL, Color Grading, Curvas e histograma atómico en GPU). |
 | [ai_segmentation.rs](crates/maralens-engine/src/ai_segmentation.rs) | Motor IA local multi-modelo sobre ONNX Runtime (`ort` + DirectML GPU / CPU): **DETR-ResNet50-Panoptic** (200 clases COCO-Panoptic completas a 800 px), **MobileSAM** (fusión multi-punto positivo+negativo + selección coherente de objeto completo), **MODNet** (recorte fino de cabello con protección anti-falsos positivos en mascotas/paisajes) y Guided Filter. |
+| [removal.rs](crates/maralens-engine/src/removal.rs) | Eliminación de objetos: máscaras compactas (RLE), detección de la sombra, relleno con **LaMa** a 512 px por zona, textura fina copiada a resolución nativa y parches independientes de la resolución. |
 | [segmentation.rs](crates/maralens-engine/src/segmentation.rs) | Respaldo clásico de visión por computadora (Sujeto, Cielo, Objeto) y algoritmo de Auto-Tono en 1 clic. |
 | [catalog.rs](crates/maralens-engine/src/catalog.rs) | Catálogo SQLite WAL no destructivo, importación paralela en transacción única, historial Undo/Redo por foto, filtros, revinculación con SHA-256, ajustes JSON, sincronización por lotes atómica y respaldos en caliente. |
 | [export.rs](crates/maralens-engine/src/export.rs) | Planificación anti-colisiones y exportación atómica (temporal → validación → publicación) en JPEG, TIFF 16-bit y PNG 8-bit con incrustación ICC y eliminación de GPS. |
@@ -136,10 +137,11 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [src/main.rs](src-tauri/src/main.rs) | Punto de entrada Windows (`windows_subsystem = "windows"`). |
 | [src/lib.rs](src-tauri/src/lib.rs) | Inicialización de Tauri, resolución de modelos locales ONNX, hook de pánico y registro de comandos IPC. |
 | [src/cache.rs](src-tauri/src/cache.rs) | Caché LRU de 2 niveles (`TwoTierSourceCache`: 24 previews 1600 px + 1 full-res 1:1), claves VRAM y pool de workers de miniaturas en segundo plano. |
+| [src/removals.rs](src-tauri/src/removals.rs) | Calcula cada objeto eliminado una sola vez, lo guarda en memoria y en disco, y da los mismos píxeles al visor, a las miniaturas y a la exportación. |
 | [src/commands.rs](src-tauri/src/commands.rs) | `AppState` y comandos `#[tauri::command]` asíncronos (importación, render binario IPC, detección IA, presets, lotes y exportación). |
 | [src/monitor.rs](src-tauri/src/monitor.rs) | Lectura del perfil ICC del monitor activo en Windows (`WcsGetDefaultColorProfile`). |
 | [tauri.conf.json](src-tauri/tauri.conf.json) | Configuración de ventana, capacidades mínimas, empaquetado NSIS offline y recursos (`DirectML.dll` + modelos `.onnx`). [nsis/un-clic.nsh](src-tauri/nsis/un-clic.nsh) hace que el instalador funcione con un solo clic. |
-| `resources/models/` | 4 redes neuronales locales open-source (`detr_panoptic.onnx`, `mobilesam_encoder.onnx`, `mobilesam_decoder.onnx`, `modnet_portrait.onnx`) + `DirectML.dll`. |
+| `resources/models/` | Redes neuronales locales open-source (`detr_panoptic.onnx`, `mobilesam_encoder.onnx`, `mobilesam_decoder.onnx`, `modnet_portrait.onnx`, `lama_inpaint.onnx`) + `DirectML.dll`. |
 
 ---
 
@@ -151,11 +153,13 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [src/types/maralens.ts](src/types/maralens.ts) | Contratos TypeScript espejados con Rust (`Recipe`, `CameraColorProfile`, `MaskLayer`, `PhotoRecord`, `hydrateRecipe`). |
 | [src/api/backend.ts](src/api/backend.ts) | Wrapper tipado sobre `invoke`, decodificador binario `ArrayBuffer → ImageData` y diálogos nativos. |
 | [src/utils/geometry.ts](src/utils/geometry.ts) | Espejo TypeScript de `ViewportPhotoMapper` para proyectar handles de máscaras y trazos de pincel bajo rotación/enderezado/recorte. |
+| [src/utils/useRemoval.ts](src/utils/useRemoval.ts) & [removalShapes.ts](src/utils/removalShapes.ts) | Selección de lo que se va a eliminar (clic, recuadro, pincel, deshacer) y operaciones sobre sus máscaras. |
 | [src/utils/hooks.ts](src/utils/hooks.ts) | Hooks compartidos: manejadores estables, acciones diferidas y carga de miniaturas solo cuando se ven. |
 | [src/utils/format.ts](src/utils/format.ts) | Etiquetas localizadas en español (grupos, perfiles de cámara, espacios de color, proporciones) e interpolador SVG de curvas. |
 | [src/components/ViewportCanvas.tsx](src/components/ViewportCanvas.tsx) | Lienzo interactivo Zero-Copy, zoom real 100 %, vista Antes/Después dividida, recorte interactivo, pincel, caja MobileSAM y manija de rotación directa en máscaras radiales. |
 | [src/components/RightPanel.tsx](src/components/RightPanel.tsx) | Panel de Revelado (`React.memo`): Histograma, **Selector de Perfil de Cámara y Escala de Color**, Luz, Balance de Blancos, Presencia, Color, Calibración RGB/Blancos, HSL 8 bandas, Gradación 3 vías, Curvas, Detalle y pestañas de Máscaras/Recorte. |
 | [src/components/MasksPanel.tsx](src/components/MasksPanel.tsx) | Estudio de Capas IA (descubrimiento multi-capa, Persona, Sujeto, Cielo, Objeto MobileSAM) y controles locales de cada máscara. |
+| [src/components/RemovalPanel.tsx](src/components/RemovalPanel.tsx) & [RemovalOverlay.tsx](src/components/RemovalOverlay.tsx) | Pestaña **Borrar** y la selección en rojo dibujada sobre la foto. |
 | [src/components/LeftPanel.tsx](src/components/LeftPanel.tsx) | Navegador, árbol de carpetas, filtros combinables, ajustes preestablecidos JSON e historial de revisiones. |
 | [src/components/LibraryGrid.tsx](src/components/LibraryGrid.tsx) & [Filmstrip.tsx](src/components/Filmstrip.tsx) | Cuadrícula de biblioteca y tira inferior de miniaturas con concurrencia limitada y limpieza de Blob URLs. |
 | [TopBar.tsx](src/components/TopBar.tsx), [HistogramView.tsx](src/components/HistogramView.tsx), [ToneCurveEditor.tsx](src/components/ToneCurveEditor.tsx), [DevelopSlider.tsx](src/components/DevelopSlider.tsx) | Barra superior, histograma Canvas, editor interactivo de curvas y sliders táctiles/teclado. |
@@ -170,6 +174,7 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | **Agregar o ajustar un perfil de cámara (Canon, Sony, Apple, etc.)** | `crates/maralens-engine/src/camera_profiles.rs` → `src/types/maralens.ts` → `src/utils/format.ts` |
 | **Mejorar detección de escala de color / metadatos EXIF / WIC / RAW** | `crates/maralens-engine/src/decode.rs` y `crates/maralens-engine/src/color.rs` |
 | **Ajustar umbrales, fusión o modelos de segmentación IA** | `crates/maralens-engine/src/ai_segmentation.rs` |
+| **Cambiar cómo se eliminan los objetos** | `crates/maralens-engine/src/removal.rs` (sube `REMOVAL_ALGORITHM_VERSION` si cambian los píxeles) → `src-tauri/src/removals.rs` → `src/utils/useRemoval.ts` |
 | **Modificar un ajuste global de color/luz (CPU + GPU en paridad)** | `crates/maralens-engine/src/pipeline.rs` y `crates/maralens-engine/src/gpu.rs` |
 | **Cambiar el comportamiento de máscaras o rotación geométrica** | `crates/maralens-engine/src/geometry.rs`, `crates/maralens-engine/src/masks.rs` y `src/utils/geometry.ts` |
 | **Ajustar límites de RAM, caché LRU o workers de miniaturas** | `src-tauri/src/cache.rs` |

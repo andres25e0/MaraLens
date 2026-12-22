@@ -27,12 +27,14 @@ import {
   type PresetRecord,
   type Recipe,
   type RemovableCheckResult,
+  type RemovableObject,
   type RenderFrameHeader,
   type RevisionRecord,
   type RevisionSummary,
   type SamPointPrompt,
   type ThumbnailQueueStatus,
 } from "../types/maralens";
+import type { RemovalShape } from "../utils/removalShapes";
 
 export const ALL_PHOTO_EXTENSIONS = [
   "jpg", "jpeg", "jpe", "jfif", "png", "tif", "tiff", "webp", "bmp", "gif", "ico", "tga",
@@ -64,6 +66,22 @@ async function afterEdits<T>(run: () => Promise<T>): Promise<T> {
 
 function hydrateRevision(rev: RevisionRecord): RevisionRecord {
   return { ...rev, recipe: hydrateRecipe(rev.recipe) };
+}
+
+interface RawShapes {
+  width: number;
+  height: number;
+  mask_rle: string;
+  shadow_rle: string;
+}
+
+type RawRemovable = RawShapes & Omit<RemovableObject, "shape" | "shadow">;
+
+function shapesOf({ width, height, mask_rle, shadow_rle }: RawShapes) {
+  return {
+    shape: { width, height, rle: mask_rle },
+    shadow: shadow_rle ? { width, height, rle: shadow_rle } : null,
+  };
 }
 
 function decodeBinaryRenderResponse(buffer: ArrayBuffer): Omit<DecodedRenderFrame, "geometry"> {
@@ -292,6 +310,47 @@ export const backend = {
 
   getAiEngineStatus(): Promise<AiEngineStatus> {
     return invoke("get_ai_engine_status");
+  },
+
+  /**
+   * What can be erased with one click. Without `detailed` it answers sooner, with silhouettes that are
+   * less precise for small objects. A newer search makes this one fail.
+   */
+  async detectRemovableObjects(photoId: string, detailed: boolean): Promise<RemovableObject[]> {
+    const found = await afterEdits(() =>
+      invoke<RawRemovable[]>("detect_removable_objects", { photoId, detailed })
+    );
+    return found.map((o) => ({
+      id: o.id,
+      label: o.label,
+      category: o.category,
+      coverage_pct: o.coverage_pct,
+      ...shapesOf(o),
+    }));
+  },
+
+  /** Object under a point, or inside a box around it, in photo space. */
+  async selectObjectToRemove(
+    photoId: string,
+    x: number,
+    y: number,
+    boxW: number,
+    boxH: number
+  ): Promise<{ shape: RemovalShape; shadow: RemovalShape | null } | null> {
+    const found = await afterEdits(() =>
+      invoke<RawShapes & { coverage_pct: number }>("select_object_to_remove", { photoId, x, y, boxW, boxH })
+    );
+    return found.coverage_pct > 0 ? shapesOf(found) : null;
+  },
+
+  /** Computes what the recipe erases, so that showing and saving it is immediate. */
+  prepareRemovals(photoId: string, recipe: Recipe): Promise<void> {
+    return invoke("prepare_removals", { photoId, recipe });
+  },
+
+  /** Loads the removal model ahead of its first use. */
+  warmUpRemoval(): Promise<void> {
+    return invoke("warm_up_removal");
   },
 
   detectAllAiLayers(photoId: string, feather: number): Promise<DetectedLayer[]> {

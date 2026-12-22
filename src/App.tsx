@@ -48,6 +48,7 @@ import {
   uncroppedGeometry,
 } from "./utils/geometry";
 import { useEvent } from "./utils/hooks";
+import { useRemoval } from "./utils/useRemoval";
 
 interface ToastItem {
   id: number;
@@ -325,6 +326,16 @@ export const App: React.FC = () => {
     [requestThumbs]
   );
 
+  // The last notice can be missed while the window starts: ask again if the queue goes quiet.
+  useEffect(() => {
+    if (!thumbQueue.running) return;
+    const timer = window.setTimeout(
+      () => void backend.getThumbnailQueueStatus().then(setThumbQueue).catch(() => {}),
+      1500
+    );
+    return () => window.clearTimeout(timer);
+  }, [thumbQueue]);
+
   // ---- Catalog ----
 
   const catalogSeqRef = useRef(0);
@@ -592,11 +603,35 @@ export const App: React.FC = () => {
 
   const reloadActiveRecipe = async () => {
     const photoId = editablePhotoId();
-    if (!photoId) return;
+    if (photoId) await reloadIfOpen(photoId);
+  };
+
+  const reloadIfOpen = async (photoId: string) => {
+    if (editablePhotoId() !== photoId) return;
     const current = await backend.getPhotoRecipe(photoId);
     if (editablePhotoId() !== photoId) return;
     applySession({ photoId, recipe: current, interactive: false });
     await syncRevision(photoId);
+  };
+
+  /** Saves an edit the user asked for in its own photo, even if another one is open by now. */
+  const commitToPhoto = async (
+    photoId: string,
+    label: string,
+    update: (current: Recipe) => Recipe
+  ): Promise<boolean> => {
+    if (editablePhotoId() === photoId) return commitFor(photoId, label, update);
+    let saved = false;
+    await trackSave(async () => {
+      await backend.commitRecipe(photoId, update(await backend.getPhotoRecipe(photoId)), label);
+      saved = true;
+      scheduleThumbRefresh(photoId);
+      const record = await backend.getPhoto(photoId);
+      setPhotos((prev) => prev.map((p) => (p.id === photoId ? record : p)));
+      // The user may have come back to it in the meantime.
+      await reloadIfOpen(photoId);
+    }, "Error al guardar cambios: ");
+    return saved;
   };
 
   // Load recipe + history when the active photo changes
@@ -672,8 +707,18 @@ export const App: React.FC = () => {
     }
   };
 
-  const toggleToolTab = (tab: "masks" | "crop") =>
+  const toggleToolTab = (tab: Exclude<DevelopToolTab, "edit">) =>
     handleSelectToolTab(activeToolTab === tab ? "edit" : tab);
+
+  const removalActive = activeModule === "develop" && activeToolTab === "remove";
+  const removal = useRemoval({
+    photo: session.photoId !== null && session.photoId === activePhotoId ? activePhoto : null,
+    removals: recipe.removals,
+    active: removalActive,
+    currentRecipe: () => sessionRef.current.recipe,
+    commitFor: commitToPhoto,
+    notify: pushToast,
+  });
 
   // ---- Auto Tone & Automatic Mask Detection (100% Local!) ----
 
@@ -1225,7 +1270,8 @@ export const App: React.FC = () => {
         openExport(document.activeElement as HTMLElement | null);
       } else if ((key === "z" || key === "y") && !typing) {
         e.preventDefault();
-        void (key === "y" || e.shiftKey ? handleRedo() : handleUndo());
+        if (key === "y" || e.shiftKey) void handleRedo();
+        else if (!(removalActive && removal.undoStep())) void handleUndo();
       }
       return;
     }
@@ -1247,7 +1293,13 @@ export const App: React.FC = () => {
       setEyedropperActive(false);
       setObjectPickActive(false);
       setBrushConfig((c) => ({ ...c, active: false }));
-      if (activeToolTab === "crop") handleSelectToolTab("edit");
+      if (removalActive && removal.selection) removal.clear();
+      else if (activeToolTab === "crop" || removalActive) handleSelectToolTab("edit");
+      return;
+    }
+    if (e.key === "Enter" && removalActive && !(target instanceof HTMLButtonElement)) {
+      e.preventDefault();
+      void removal.remove();
       return;
     }
 
@@ -1274,9 +1326,9 @@ export const App: React.FC = () => {
     } else if (key === "z") {
       if (zoomMode === "100") showFit();
       else show100();
-    } else if (key === "m" || key === "r") {
+    } else if (key === "m" || key === "r" || key === "b") {
       setActiveModule("develop");
-      toggleToolTab(key === "m" ? "masks" : "crop");
+      toggleToolTab(key === "m" ? "masks" : key === "r" ? "crop" : "remove");
     } else if (key === "w") {
       setActiveModule("develop");
       setEyedropperActive((v) => !v);
@@ -1385,6 +1437,7 @@ export const App: React.FC = () => {
   const onAppendBrushStroke = useEvent(handleAppendBrushStroke);
   const onToggleCropTab = useEvent(() => toggleToolTab("crop"));
   const onToggleMasksTab = useEvent(() => toggleToolTab("masks"));
+  const onToggleRemovalTab = useEvent(() => toggleToolTab("remove"));
   const onToggleEyedropper = useCallback(() => setEyedropperActive((v) => !v), []);
   const onRotate90 = useEvent(() => {
     const current = sessionRef.current.recipe;
@@ -1534,6 +1587,7 @@ export const App: React.FC = () => {
               activeMask={activeMask}
               objectPickActive={objectPickActive}
               brushConfig={brushConfig}
+              removal={removalActive ? removal : null}
               zoomMode={zoomMode}
               zoomScale={zoomScale}
               pan={pan}
@@ -1547,6 +1601,7 @@ export const App: React.FC = () => {
               onAppendBrushStroke={onAppendBrushStroke}
               onToggleCropMode={onToggleCropTab}
               onToggleMasksTab={onToggleMasksTab}
+              onToggleRemovalTab={onToggleRemovalTab}
               onToggleEyedropper={onToggleEyedropper}
               onRotate90={onRotate90}
               onSetStars={onSetActiveStars}
@@ -1600,6 +1655,7 @@ export const App: React.FC = () => {
             onCreateLuminance={onCreateLuminance}
             onRedetectMask={onRedetectMask}
             onChangeBrushConfig={onChangeBrushConfig}
+            removal={removal}
           />
         )}
       </main>

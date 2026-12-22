@@ -1,4 +1,4 @@
-# Inventario de Licencias de Terceros — MaraLens v1.1
+# Inventario de Licencias de Terceros — MaraLens v1.2
 
 Todos los componentes incluidos cuentan con licencias compatibles con la distribución de **MaraLens** bajo **GPL-3.0-only**. No se incluyen fuentes privativas ni servicios en la nube.
 
@@ -31,6 +31,9 @@ Todos los componentes incluidos cuentan con licencias compatibles con la distrib
 | `detr_panoptic.onnx` (`facebook/detr-resnet-50-panoptic`) | Detección panóptica de 200 clases (personas, objetos, cielo, vegetación, arquitectura) | Apache-2.0 |
 | `mobilesam_encoder.onnx` + `mobilesam_decoder.onnx` (`MobileSAM`) | Segmentación interactiva clic/recuadro y refinamiento multi-punto de contornos | MIT / Apache-2.0 |
 | `modnet_portrait.onnx` (`MODNet`) | Recorte fino de cabello y siluetas de retrato humano | Apache-2.0 |
+| `lama_inpaint.onnx` ([`LaMa`, `advimman/lama`](https://github.com/advimman/lama)) | Rellena el hueco que deja un objeto eliminado | Apache-2.0 |
+
+**Cambios sobre LaMa (sección 4 de la licencia Apache-2.0):** el modelo original fue convertido a ONNX por [`Carve/LaMa-ONNX`](https://huggingface.co/Carve/LaMa-ONNX) y sus pesos comprimidos a 4 y 8 bits por [`othytenk/lama-int4-int8`](https://huggingface.co/othytenk/lama-int4-int8) (`lama_r4.onnx`), ambos bajo Apache-2.0. Para MaraLens se fijó además el tamaño de lote en 1 y se simplificó el grafo con ONNX Runtime, sin cambiar los pesos, para que cargue más rápido.
 
 ## Dependencias Frontend (`package-lock.json`)
 

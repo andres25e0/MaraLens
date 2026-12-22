@@ -14,7 +14,7 @@ use tiff::tags::Tag;
 use uuid::Uuid;
 
 use crate::color::{convert_linear_srgb_to_output_rgb_f32, OutputColorProfile};
-use crate::decode::{decode_to_linear, detect_and_validate_format};
+use crate::decode::{decode_to_linear, detect_and_validate_format, LinearImage};
 use crate::error::{EngineError, EngineResult};
 use crate::pipeline::process_linear_cpu;
 use crate::recipe::Recipe;
@@ -224,12 +224,17 @@ pub fn preview_export_plan(
 
 /// Executes a batch export with fixed recipe snapshots, atomic temp-file write + validation + publish,
 /// cancellation preserving completed copies, and detailed summary (RF35-RF38).
+/// Erases the objects removed in a task's recipe from its full-resolution photo. The replacement pixels
+/// come from the AI engine and its cache, which this module knows nothing about.
+pub type RemovalStep<'a> = &'a dyn Fn(&ExportTaskInput, LinearImage) -> EngineResult<LinearImage>;
+
 pub fn execute_export_batch<F>(
     tasks: &[ExportTaskInput],
     settings: &ExportSettings,
     scope: &AuthorizedScope,
     cataloged_original_keys: &HashSet<String>,
     cancel_flag: &AtomicBool,
+    apply_removals: RemovalStep<'_>,
     mut on_progress: F,
 ) -> ExportBatchSummary
 where
@@ -262,6 +267,7 @@ where
             settings,
             scope,
             cataloged_original_keys,
+            apply_removals,
         );
 
         let outcome = match res {
@@ -324,6 +330,7 @@ pub fn export_single_atomic(
     settings: &ExportSettings,
     scope: &AuthorizedScope,
     cataloged_original_keys: &HashSet<String>,
+    apply_removals: RemovalStep<'_>,
 ) -> EngineResult<(PathBuf, u32, u32)> {
     // Verify original availability (handles disconnected removable media gracefully!)
     if !task.original_path.exists() {
@@ -338,7 +345,10 @@ pub fn export_single_atomic(
     )?;
 
     // Decode & run exact deterministic linear pipeline (same as preview, RF12-RF28)
-    let linear = decode_to_linear(&task.original_path)?;
+    let mut linear = decode_to_linear(&task.original_path)?;
+    if task.recipe_snapshot.removals.iter().any(|r| r.enabled) {
+        linear = apply_removals(task, linear)?;
+    }
     let mut processed =
         process_linear_cpu(&linear, &task.recipe_snapshot, settings.max_long_edge, Some(512));
     drop(linear);

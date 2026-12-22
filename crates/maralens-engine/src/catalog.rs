@@ -1554,6 +1554,26 @@ impl Catalog {
         Ok(None)
     }
 
+    /// Deletes the oldest cache files of one kind until they take at most `max_bytes`.
+    pub fn prune_cache(&mut self, scale: &str, max_bytes: u64) -> EngineResult<()> {
+        let entries: Vec<(String, String, i64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT clave, archivo_cache, tamano_bytes FROM cache WHERE escala = ?1 ORDER BY fecha DESC",
+            )?
+            .query_map(params![scale], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut kept = 0u64;
+        for (key, file, bytes) in entries {
+            kept += bytes.max(0) as u64;
+            if kept > max_bytes {
+                let _ = std::fs::remove_file(self.cache_dir.join(file));
+                self.conn.execute("DELETE FROM cache WHERE clave = ?1", params![key])?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn cache_stats(&self) -> EngineResult<CacheStats> {
         let mut file_count = 0usize;
         let mut total_bytes = 0u64;

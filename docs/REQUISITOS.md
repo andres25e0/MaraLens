@@ -153,6 +153,13 @@ El documento original establece una sesión típica de trabajo que valida el flu
 | **F01** | Adaptación móvil ARM64 reutilizando el motor de revelado sin interfaz. | **Preparado arquitectónicamente:** `crates/maralens-engine` es 100 % independiente de Tauri y de la UI. |
 | **F02** | Máscaras paramétricas (radial, lineal, pincel) y selección local por IA con licencias libres verificadas y refinamiento manual. | **Implementado y verificado en v1.0:** máscaras radiales/lineales/pincel/luminancia/color fijadas en *photo-space* (giran y se recortan con la foto) + 4 modelos ONNX 100 % locales (`DETR-ResNet50-Panoptic` 200 clases, `MobileSAM` interactivo y `MODNet` para cabello) acelerados por DirectML GPU / CPU. |
 
+### Ampliaciones incorporadas en v1.2
+
+| Ampliación | Descripción | Verificación |
+| --- | --- | --- |
+| **Eliminar objetos** | Selección automática, por clic, por recuadro o con pincel, y relleno local con `LaMa` (ONNX, Apache-2.0). Se guarda en la receta como una máscara, así que respeta el historial, el antes/después, las miniaturas y la exportación a resolución completa. | Pruebas de `removal.rs`, `erased_objects_disappear_everywhere_and_come_back` y `erased_objects_survive_a_restart_and_a_lost_cache` |
+| **IA con menos memoria** | Los modelos devuelven la memoria de trabajo después de cada uso, también en las máscaras automáticas. La prueba `the_graphics_card_gives_the_same_results_as_the_cpu` comprueba que los resultados no cambian. | Medido con una foto de 25 MP tras buscar y eliminar un objeto: de 4,1 GB a 1,4 GB |
+
 ### Ampliaciones adicionales incorporadas en v1.0
 - **Arquetipos de color de cámaras y smartphones (`camera_profiles.rs`):** 17 perfiles con paridad CPU/GPU para **Apple iPhone** (Display P3 Natural, Vívido HDR, Apple Log), **Canon** (Estándar, Retrato, Paisaje, C-Log), **Sony** (ST, S-Cinetone, Retrato, S-Log3), **Nikon**, **Fujifilm** (Classic Chrome, Velvia), **Android Display P3** y **Neutro**.
 - **Suite de color avanzada:** Mezclador HSL de 8 bandas, Calibración primaria RGB y escala de blancos, Gradación de color en 3 vías (Sombras/Medios/Luces), Claridad y Borrar neblina.

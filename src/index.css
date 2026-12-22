@@ -538,9 +538,9 @@ textarea {
 /* Develop tool strip under Histogram (Lightroom Classic style) */
 .ml-dev-toolstrip {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
-  padding: 6px 10px;
+  padding: 6px 8px;
   background: var(--bg-header);
   border-bottom: 1px solid var(--border-subtle);
 }
@@ -1070,4 +1070,168 @@ textarea {
   color: var(--text-secondary);
   font-weight: 600;
   background: var(--bg-header);
+}
+
+/* Icon above the name: the four tools fit whatever the number of masks. */
+.ml-dev-toolstrip .ml-dev-toolbtn {
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  height: auto;
+  padding: 5px 2px;
+  white-space: nowrap;
+}
+
+/* ================= OBJECT REMOVAL ================= */
+
+.ml-removal-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.ml-removal-overlay.working {
+  animation: ml-removal-pulse 0.7s ease-in-out infinite alternate;
+}
+
+@keyframes ml-removal-pulse {
+  to {
+    opacity: 0.35;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ml-removal-overlay.working {
+    animation: none;
+  }
+}
+
+.ml-removal-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.ml-removal-badge {
+  padding: 2px 7px;
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  font-size: 10px;
+  color: var(--text-secondary);
+}
+
+.ml-removal-badge.ready {
+  border-color: rgba(60, 196, 108, 0.5);
+  color: #7fe0a2;
+}
+
+.ml-removal-tools {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 4px;
+}
+
+.ml-removal-adjust {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto auto;
+  gap: 4px;
+}
+
+.ml-removal-tools .ml-btn,
+.ml-removal-adjust .ml-btn {
+  justify-content: center;
+}
+
+.ml-removal-hint {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.ml-removal-option {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.ml-removal-go {
+  height: 34px;
+  justify-content: center;
+  font-weight: 600;
+}
+
+.ml-removal-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ml-removal-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 11.5px;
+  text-align: left;
+}
+
+button.ml-removal-item {
+  cursor: pointer;
+}
+
+button.ml-removal-item:hover:not(:disabled) {
+  background: var(--bg-hover);
+}
+
+.ml-removal-item.on {
+  border-color: rgba(255, 98, 118, 0.7);
+  background: rgba(255, 70, 92, 0.14);
+}
+
+.ml-removal-item.off .ml-removal-name {
+  color: var(--text-muted);
+  text-decoration: line-through;
+}
+
+.ml-removal-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 3px;
+}
+
+.ml-removal-item.on .ml-removal-check {
+  border-color: #ff6276;
+  background: #ff465c;
+  color: #fff;
+}
+
+.ml-removal-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ml-removal-size {
+  font-size: 10.5px;
+  color: var(--text-muted);
 }

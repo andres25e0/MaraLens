@@ -1,3 +1,5 @@
+import type { RemovalShape } from "../utils/removalShapes";
+
 export type AdjustmentGroup =
   | "color_profile"
   | "light"
@@ -281,11 +283,34 @@ export interface SamPointPrompt {
   positive: boolean;
 }
 
+/** Something in the photo that can be erased with one click. */
+export interface RemovableObject {
+  id: string;
+  label: string;
+  category: string;
+  coverage_pct: number;
+  shape: RemovalShape;
+  /** The shadow it casts, when it has a clear one. */
+  shadow: RemovalShape | null;
+}
+
+/** An area erased from the photo, filled in by the local AI. */
+export interface RemovalLayer {
+  id: string;
+  name: string;
+  enabled: boolean;
+  mask_width: number;
+  mask_height: number;
+  /** Base64 run lengths, see `RemovalShape`. */
+  mask_rle: string;
+}
+
 export interface AiEngineStatus {
   models_ready: boolean;
   has_detr: boolean;
   has_modnet: boolean;
   has_sam: boolean;
+  has_inpaint: boolean;
   execution_provider: string;
   models_dir: string;
 }
@@ -339,6 +364,8 @@ export interface Recipe {
   detail: DetailSettings;
   geometry: GeometrySettings;
   masks: MaskLayer[];
+  /** Objects erased from the photo, in the order they were erased. */
+  removals: RemovalLayer[];
 }
 
 export interface PartialRecipeGroups {
@@ -579,7 +606,7 @@ export interface RemovableCheckResult {
 }
 
 export type ActiveModule = "library" | "develop";
-export type DevelopToolTab = "edit" | "masks" | "crop";
+export type DevelopToolTab = "edit" | "masks" | "remove" | "crop";
 export type SaveState = "saved" | "saving" | "error";
 
 export function createDefaultHsl(): HslMixerSettings {
@@ -704,6 +731,7 @@ export function createDefaultRecipe(isRaw = false): Recipe {
       },
     },
     masks: [],
+    removals: [],
   };
 }
 
@@ -735,11 +763,15 @@ export function hydrateRecipe(raw: Partial<Recipe>): Recipe {
       crop: { ...def.geometry.crop, ...(raw.geometry?.crop ?? {}) },
     },
     masks: Array.isArray(raw.masks) ? raw.masks : [],
+    removals: Array.isArray(raw.removals) ? raw.removals : [],
   };
 }
 
 /** The engine rejects recipes with more masks than this. */
 export const MAX_MASKS = 24;
+
+/** The engine rejects recipes with more erased areas than this. */
+export const MAX_REMOVALS = 100;
 
 export function createDefaultFilter(): PhotoFilter {
   return {

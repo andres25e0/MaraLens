@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Crop,
+  Eraser,
   Layers,
   Pipette,
   RotateCcw,
@@ -40,6 +41,8 @@ import {
 import { orientedPhotoDims, rotateGeometry90 } from "../utils/geometry";
 import { DevelopSlider } from "./DevelopSlider";
 import { HistogramView } from "./HistogramView";
+import type { RemovalController } from "../utils/useRemoval";
+import { RemovalPanel } from "./RemovalPanel";
 import { MasksPanel, type BrushToolConfig } from "./MasksPanel";
 import { ToneCurveEditor } from "./ToneCurveEditor";
 
@@ -106,6 +109,8 @@ interface RightPanelProps {
   onCreateLuminance: () => void;
   onRedetectMask: (mask: MaskLayer, sensitivity: number, feather: number) => void;
   onChangeBrushConfig: (cfg: BrushToolConfig) => void;
+
+  removal: RemovalController;
 }
 
 export const RightPanel: React.FC<RightPanelProps> = React.memo(({
@@ -147,6 +152,7 @@ export const RightPanel: React.FC<RightPanelProps> = React.memo(({
   onCreateLuminance,
   onRedetectMask,
   onChangeBrushConfig,
+  removal,
 }) => {
   const [openSec, setOpenSec] = useState({
     light: true,
@@ -382,7 +388,7 @@ export const RightPanel: React.FC<RightPanelProps> = React.memo(({
         )}
       </div>
 
-      {/* Lightroom Classic Tool Strip: Edición | Máscaras | Recorte */}
+      {/* Lightroom Classic Tool Strip: Edición | Máscaras | Borrar | Recorte */}
       <div className="ml-dev-toolstrip" role="tablist" aria-label="Herramientas de revelado">
         <button
           type="button"
@@ -404,6 +410,17 @@ export const RightPanel: React.FC<RightPanelProps> = React.memo(({
         >
           <Layers size={13} />
           Máscaras{recipe.masks.length > 0 ? ` (${recipe.masks.length})` : ""}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeToolTab === "remove"}
+          className={`ml-dev-toolbtn ${activeToolTab === "remove" ? "active" : ""}`}
+          onClick={() => onSelectToolTab("remove")}
+          title="Eliminar objetos y personas con IA local (B)"
+        >
+          <Eraser size={13} />
+          Borrar
         </button>
         <button
           type="button"
@@ -448,6 +465,15 @@ export const RightPanel: React.FC<RightPanelProps> = React.memo(({
           onCommitMasks={(m, lbl) => onCommitRecipe({ ...recipe, masks: m }, lbl)}
           onRedetectMask={onRedetectMask}
           onChangeBrushConfig={onChangeBrushConfig}
+        />
+      )}
+
+      {activeToolTab === "remove" && (
+        <RemovalPanel
+          removal={removal}
+          layers={recipe.removals}
+          aiStatus={aiStatus}
+          disabled={disabled}
         />
       )}
 

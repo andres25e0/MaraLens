@@ -259,7 +259,7 @@ export const PreferencesDialog: React.FC<PreferencesDialogProps> = ({
             Deshacer/Rehacer · <code>← / →</code> Cambiar foto · <code>0–5</code> Estrellas · <code>F</code>{" "}
             Favorita · <code>Z</code> Ajustar / 100 % · <code>Espacio+Arrastrar</code> Desplazar ·{" "}
             <code>\</code> Mantener para Original · <code>W</code> Cuentagotas · <code>R</code> Recorte ·{" "}
-            <code>J</code> Avisos de recorte · <code>F6/F7/F8</code> Ocultar paneles · <code>Esc</code> Cerrar
+            <code>M</code> Máscaras · <code>B</code> Eliminar objetos · <code>J</code> Avisos de recorte · <code>F6/F7/F8</code> Ocultar paneles · <code>Esc</code> Cerrar
             diálogo.
           </div>
         </div>
