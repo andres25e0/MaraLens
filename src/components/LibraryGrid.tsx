@@ -1,4 +1,4 @@
-import React from "react";
+import React, { useMemo, useRef } from "react";
 import {
   CheckSquare,
   Copy,
@@ -11,6 +11,7 @@ import {
   Trash2,
 } from "lucide-react";
 import type { PhotoRecord } from "../types/maralens";
+import { useVisiblePhotos } from "../utils/hooks";
 
 interface LibraryGridProps {
   photos: PhotoRecord[];
@@ -28,7 +29,125 @@ interface LibraryGridProps {
   onOpenBatchSync: (trigger: HTMLElement | null) => void;
   onOpenExport: (trigger: HTMLElement | null) => void;
   onOpenImport: (trigger: HTMLElement | null) => void;
+  onThumbsVisible: (photoIds: string[]) => void;
 }
+
+interface PhotoCardProps
+  extends Pick<
+    LibraryGridProps,
+    "onSelectPhoto" | "onOpenInDevelop" | "onSetStars" | "onToggleFavorite" | "onOpenRelink"
+  > {
+  photo: PhotoRecord;
+  thumb: string | undefined;
+  isActive: boolean;
+  isSelected: boolean;
+}
+
+/** Memoized: selecting or rating a photo only re-renders the cards that change. */
+const PhotoCard: React.FC<PhotoCardProps> = React.memo(({
+  photo,
+  thumb,
+  isActive,
+  isSelected,
+  onSelectPhoto,
+  onOpenInDevelop,
+  onSetStars,
+  onToggleFavorite,
+  onOpenRelink,
+}) => (
+  <div
+    data-photo-id={photo.id}
+    role="gridcell"
+    tabIndex={0}
+    aria-selected={isSelected}
+    className={`ml-photo-card ${isSelected ? "selected" : ""}`}
+    style={{
+      outline: isActive ? "1px solid var(--accent)" : undefined,
+    }}
+    onClick={(e) => onSelectPhoto(photo, e.ctrlKey || e.metaKey, e.shiftKey)}
+    onDoubleClick={() => onOpenInDevelop(photo)}
+    onKeyDown={(e) => {
+      // Enter on the stars, heart or relink button belongs to that button.
+      if (e.key === "Enter" && e.target === e.currentTarget) {
+        e.preventDefault();
+        onOpenInDevelop(photo);
+      }
+    }}
+  >
+    <div className="ml-photo-thumb-box">
+      {thumb ? (
+        <img src={thumb} alt={photo.file_name} decoding="async" />
+      ) : (
+        <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
+          {photo.is_missing ? "Sin archivo" : "Generando…"}
+        </span>
+      )}
+
+      <div className="ml-card-badges">
+        <span className="ml-badge">
+          {photo.is_raw ? "RAW" : photo.format}
+          {photo.is_edited ? " · ±" : ""}
+        </span>
+        {photo.is_missing && (
+          <button
+            type="button"
+            className="ml-badge ml-badge-missing"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenRelink(photo);
+            }}
+            title="Original movido o unidad desconectada: clic para volver a vincular (RF06)"
+          >
+            <Link2Off size={10} style={{ verticalAlign: "middle", marginRight: 3 }} />
+            Vincular
+          </button>
+        )}
+      </div>
+    </div>
+
+    <div className="ml-card-meta">
+      <div className="ml-card-name" title={photo.path}>
+        {photo.file_name}
+      </div>
+      <div className="ml-card-actions">
+        <div className="ml-stars">
+          {[1, 2, 3, 4, 5].map((n) => (
+            <button
+              key={n}
+              type="button"
+              className={`ml-star-btn ${photo.stars >= n ? "filled" : ""}`}
+              aria-label={`Asignar ${n} estrellas a ${photo.file_name}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSetStars(photo.id, photo.stars === n ? 0 : n);
+              }}
+            >
+              <Star size={12} fill={photo.stars >= n ? "currentColor" : "none"} />
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className="ml-icon-btn"
+          style={{ width: 22, height: 22 }}
+          aria-label={`Favorita: ${photo.file_name}`}
+          aria-pressed={photo.is_favorite}
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleFavorite(photo.id, !photo.is_favorite);
+          }}
+        >
+          <Heart
+            size={13}
+            color={photo.is_favorite ? "var(--fav-rose)" : "currentColor"}
+            fill={photo.is_favorite ? "var(--fav-rose)" : "none"}
+          />
+        </button>
+      </div>
+    </div>
+  </div>
+));
 
 export const LibraryGrid: React.FC<LibraryGridProps> = React.memo(({
   photos,
@@ -46,7 +165,12 @@ export const LibraryGrid: React.FC<LibraryGridProps> = React.memo(({
   onOpenBatchSync,
   onOpenExport,
   onOpenImport,
+  onThumbsVisible,
 }) => {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const selected = useMemo(() => new Set(selectedIds), [selectedIds]);
+  useVisiblePhotos(scrollRef, photos, onThumbsVisible);
+
   if (totalPhotoCount === 0) {
     return (
       <div
@@ -147,111 +271,27 @@ export const LibraryGrid: React.FC<LibraryGridProps> = React.memo(({
       </div>
 
       {/* Contact Sheet Grid */}
-      <div className="ml-grid-scroll">
+      <div ref={scrollRef} className="ml-grid-scroll">
         {photos.length === 0 ? (
           <div style={{ textAlign: "center", color: "var(--text-muted)", marginTop: 48 }}>
             Ninguna fotografía coincide con los filtros activos.
           </div>
         ) : (
           <div className="ml-photo-grid" role="grid" aria-label="Cuadrícula de biblioteca">
-            {photos.map((photo) => {
-              const isSelected = selectedIds.includes(photo.id);
-              const isActive = activePhotoId === photo.id;
-              const thumb = thumbUrls[photo.id];
-              return (
-                <div
-                  key={photo.id}
-                  role="gridcell"
-                  tabIndex={0}
-                  aria-selected={isSelected}
-                  className={`ml-photo-card ${isSelected ? "selected" : ""}`}
-                  style={{
-                    outline: isActive ? "1px solid var(--accent)" : undefined,
-                  }}
-                  onClick={(e) => onSelectPhoto(photo, e.ctrlKey || e.metaKey, e.shiftKey)}
-                  onDoubleClick={() => onOpenInDevelop(photo)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      onOpenInDevelop(photo);
-                    }
-                  }}
-                >
-                  <div className="ml-photo-thumb-box">
-                    {thumb ? (
-                      <img src={thumb} alt={photo.file_name} loading="lazy" />
-                    ) : (
-                      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                        {photo.is_missing ? "Sin archivo" : "Generando…"}
-                      </span>
-                    )}
-
-                    <div className="ml-card-badges">
-                      <span className="ml-badge">
-                        {photo.is_raw ? "RAW" : photo.format}
-                        {photo.is_edited ? " · ±" : ""}
-                      </span>
-                      {photo.is_missing && (
-                        <button
-                          type="button"
-                          className="ml-badge ml-badge-missing"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenRelink(photo);
-                          }}
-                          title="Original movido o unidad desconectada: clic para volver a vincular (RF06)"
-                        >
-                          <Link2Off size={10} style={{ verticalAlign: "middle", marginRight: 3 }} />
-                          Vincular
-                        </button>
-                      )}
-                    </div>
-                  </div>
-
-                  <div className="ml-card-meta">
-                    <div className="ml-card-name" title={photo.path}>
-                      {photo.file_name}
-                    </div>
-                    <div className="ml-card-actions">
-                      <div className="ml-stars">
-                        {[1, 2, 3, 4, 5].map((n) => (
-                          <button
-                            key={n}
-                            type="button"
-                            className={`ml-star-btn ${photo.stars >= n ? "filled" : ""}`}
-                            aria-label={`Asignar ${n} estrellas a ${photo.file_name}`}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onSetStars(photo.id, photo.stars === n ? 0 : n);
-                            }}
-                          >
-                            <Star size={12} fill={photo.stars >= n ? "currentColor" : "none"} />
-                          </button>
-                        ))}
-                      </div>
-
-                      <button
-                        type="button"
-                        className="ml-icon-btn"
-                        style={{ width: 22, height: 22 }}
-                        aria-label={`Favorita: ${photo.file_name}`}
-                        aria-pressed={photo.is_favorite}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onToggleFavorite(photo.id, !photo.is_favorite);
-                        }}
-                      >
-                        <Heart
-                          size={13}
-                          color={photo.is_favorite ? "var(--fav-rose)" : "currentColor"}
-                          fill={photo.is_favorite ? "var(--fav-rose)" : "none"}
-                        />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
+            {photos.map((photo) => (
+              <PhotoCard
+                key={photo.id}
+                photo={photo}
+                thumb={thumbUrls[photo.id]}
+                isActive={photo.id === activePhotoId}
+                isSelected={selected.has(photo.id)}
+                onSelectPhoto={onSelectPhoto}
+                onOpenInDevelop={onOpenInDevelop}
+                onSetStars={onSetStars}
+                onToggleFavorite={onToggleFavorite}
+                onOpenRelink={onOpenRelink}
+              />
+            ))}
           </div>
         )}
       </div>

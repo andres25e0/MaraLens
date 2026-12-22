@@ -37,6 +37,7 @@ import {
   COLOR_SPACE_LABELS,
   targetAspectRatio,
 } from "../utils/format";
+import { orientedPhotoDims, rotateGeometry90 } from "../utils/geometry";
 import { DevelopSlider } from "./DevelopSlider";
 import { HistogramView } from "./HistogramView";
 import { MasksPanel, type BrushToolConfig } from "./MasksPanel";
@@ -280,8 +281,9 @@ export const RightPanel: React.FC<RightPanelProps> = React.memo(({
   const applyAspectRatio = (mode: CropAspectMode, portrait: boolean) => {
     if (!activePhoto) return;
     const isSwapped = recipe.geometry.rotate_90_steps % 2 === 1;
-    const effW = isSwapped ? activePhoto.height : activePhoto.width;
-    const effH = isSwapped ? activePhoto.width : activePhoto.height;
+    const [photoW, photoH] = orientedPhotoDims(activePhoto);
+    const effW = isSwapped ? photoH : photoW;
+    const effH = isSwapped ? photoW : photoH;
     const target = targetAspectRatio(mode, portrait, effW, effH);
 
     let nx = recipe.geometry.crop.x;
@@ -321,11 +323,7 @@ export const RightPanel: React.FC<RightPanelProps> = React.memo(({
   };
 
   const rotateBy = (delta: number) => {
-    const nextSteps = ((recipe.geometry.rotate_90_steps + delta) % 4 + 4) % 4;
-    const next: Recipe = {
-      ...recipe,
-      geometry: { ...recipe.geometry, rotate_90_steps: nextSteps },
-    };
+    const next: Recipe = { ...recipe, geometry: rotateGeometry90(recipe.geometry, delta) };
     onPreviewRecipe(next);
     onCommitRecipe(next, delta > 0 ? "Girar 90° horario" : "Girar 90° antihorario");
   };
@@ -602,7 +600,7 @@ export const RightPanel: React.FC<RightPanelProps> = React.memo(({
                 <select
                   aria-label="Perfil de color de cámara o teléfono"
                   className="ml-select"
-                  style={{ flex: 1, fontSize: 11.5, height: 26 }}
+                  style={{ flex: 1, minWidth: 0, fontSize: 11.5, height: 26 }}
                   disabled={disabled}
                   value={recipe.camera_profile ?? "neutral"}
                   onChange={(e) => {

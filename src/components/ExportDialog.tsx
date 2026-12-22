@@ -25,7 +25,7 @@ function makePresetSettings(kind: ExportPresetKind, destinationDir: string): Exp
       jpeg_quality: 100,
       max_long_edge: null,
       output_profile: "srgb",
-      strip_gps: false,
+      strip_gps: true,
       preserve_alpha: false,
       jpeg_matte_rgb: [255, 255, 255],
       name_suffix: "",
@@ -70,6 +70,16 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ photos, onClose }) =
   const [progress, setProgress] = useState<ExportProgressEvent | null>(null);
   const [summary, setSummary] = useState<ExportBatchSummary | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  /** Text of the size field while it is being typed; "2" on the way to "2048" is not a size yet. */
+  const [edgeText, setEdgeText] = useState<string | null>(null);
+
+  const commitLongEdge = () => {
+    if (edgeText === null) return;
+    const wanted = Math.round(Number(edgeText));
+    const edge = edgeText.trim() && wanted > 0 ? Math.max(64, Math.min(16384, wanted)) : null;
+    setEdgeText(null);
+    setSettings((s) => ({ ...s, preset_kind: "custom", max_long_edge: edge }));
+  };
 
   const photoIds = photos.map((p) => p.id);
   const hasAnyAlpha = photos.some((p) => p.has_alpha);
@@ -87,14 +97,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ photos, onClose }) =
   }, [onClose, running]);
 
   useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    void backend
-      .onExportProgress((ev) => setProgress(ev))
-      .then((fn) => {
-        unlisten = fn;
-      });
+    const listening = backend.onExportProgress((ev) => setProgress(ev));
     return () => {
-      if (unlisten) unlisten();
+      void listening.then((unlisten) => unlisten());
     };
   }, []);
 
@@ -104,16 +109,19 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ photos, onClose }) =
       return;
     }
     let cancelled = false;
-    void backend
-      .previewExport(photoIds, settings)
-      .then((items) => {
-        if (!cancelled) setPreview(items);
-      })
-      .catch(() => {
-        if (!cancelled) setPreview([]);
-      });
+    const timer = window.setTimeout(() => {
+      void backend
+        .previewExport(photoIds, settings)
+        .then((items) => {
+          if (!cancelled) setPreview(items);
+        })
+        .catch(() => {
+          if (!cancelled) setPreview([]);
+        });
+    }, 150);
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [settings, photos]);
@@ -286,14 +294,11 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ photos, onClose }) =
                 placeholder="Original"
                 min={64}
                 max={16384}
-                value={settings.max_long_edge ?? ""}
-                onChange={(e) => {
-                  const v = e.target.value.trim();
-                  setSettings((s) => ({
-                    ...s,
-                    preset_kind: "custom",
-                    max_long_edge: v ? Math.max(64, Number(v)) : null,
-                  }));
+                value={edgeText ?? settings.max_long_edge ?? ""}
+                onChange={(e) => setEdgeText(e.target.value)}
+                onBlur={commitLongEdge}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") commitLongEdge();
                 }}
               />
             </label>
@@ -336,15 +341,9 @@ export const ExportDialog: React.FC<ExportDialogProps> = ({ photos, onClose }) =
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", gap: 16, fontSize: 12 }}>
-            <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <input
-                type="checkbox"
-                disabled={running}
-                checked={settings.strip_gps}
-                onChange={(e) => setSettings((s) => ({ ...s, strip_gps: e.target.checked }))}
-              />
-              Eliminar coordenadas GPS (EXIF y XMP)
-            </label>
+            <span style={{ color: "var(--text-secondary)" }}>
+              Las copias exportadas nunca incluyen coordenadas GPS ni otros datos EXIF/XMP.
+            </span>
 
             {settings.format === "png8" && (
               <label style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>

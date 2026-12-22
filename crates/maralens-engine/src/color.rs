@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use moxcms::{ColorProfile, Layout, ToneReprCurve, TransformOptions};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::camera_profiles::DetectedColorSpace;
@@ -42,6 +43,25 @@ impl OutputColorProfile {
             OutputColorProfile::AdobeRgb => "Adobe RGB (1998)",
         }
     }
+}
+
+/// Samples per parallel block. Must stay a multiple of 3 so no RGB pixel is split between threads.
+const PAR_BLOCK: usize = 3 * 8192;
+
+/// Runs a per-pixel RGB conversion in parallel blocks.
+fn par_map_rgb<F>(src: &[f32], convert: F) -> Vec<f32>
+where
+    F: Fn(&[f32], &mut [f32]) + Sync,
+{
+    let mut out = vec![0.0_f32; src.len()];
+    out.par_chunks_mut(PAR_BLOCK)
+        .zip(src.par_chunks(PAR_BLOCK))
+        .for_each(|(dst_block, src_block)| {
+            for (dst, px) in dst_block.chunks_exact_mut(3).zip(src_block.chunks_exact(3)) {
+                convert(px, dst);
+            }
+        });
+    out
 }
 
 /// Constructs a linear-TRC ColorProfile with exact sRGB primaries (working space, Figure 3).
@@ -109,8 +129,9 @@ pub fn convert_profile_to_linear_srgb_rgb_f32(
             detail: format!("No se pudo crear transformación ICC de entrada: {:?}", e),
         })?;
     let mut dst = vec![0.0_f32; src_rgb_normalized.len()];
-    transform
-        .transform(src_rgb_normalized, &mut dst)
+    dst.par_chunks_mut(PAR_BLOCK)
+        .zip(src_rgb_normalized.par_chunks(PAR_BLOCK))
+        .try_for_each(|(d, s)| transform.transform(s, d))
         .map_err(|e| EngineError::InvalidFormat {
             detail: format!("Error al aplicar perfil ICC de entrada: {:?}", e),
         })?;
@@ -126,45 +147,39 @@ pub fn convert_detected_space_to_linear_srgb_rgb_f32(
     match space {
         DetectedColorSpace::DisplayP3 => {
             // Exact IEC Display P3 (sRGB EOTF) -> Linear sRGB D65 preserving wide-gamut headroom!
-            let mut out = vec![0.0_f32; src_rgb_normalized.len()];
-            for (dst, src) in out.chunks_exact_mut(3).zip(src_rgb_normalized.chunks_exact(3)) {
+            Ok(par_map_rgb(src_rgb_normalized, |src, dst| {
                 let r = srgb_to_linear(src[0]);
                 let g = srgb_to_linear(src[1]);
                 let b = srgb_to_linear(src[2]);
                 dst[0] = 1.2249401 * r - 0.2249401 * g;
                 dst[1] = -0.0420569 * r + 1.0420569 * g;
                 dst[2] = -0.0196376 * r - 0.0786361 * g + 1.0982737 * b;
-            }
-            Ok(out)
+            }))
         }
         DetectedColorSpace::AdobeRgb => {
             // Exact Adobe RGB (1998) gamma 563/256 -> Linear sRGB D65 preserving wide-gamut greens/reds!
             const GAMMA: f32 = 563.0 / 256.0;
-            let mut out = vec![0.0_f32; src_rgb_normalized.len()];
-            for (dst, src) in out.chunks_exact_mut(3).zip(src_rgb_normalized.chunks_exact(3)) {
+            Ok(par_map_rgb(src_rgb_normalized, |src, dst| {
                 let r = src[0].max(0.0).powf(GAMMA);
                 let g = src[1].max(0.0).powf(GAMMA);
                 let b = src[2].max(0.0).powf(GAMMA);
                 dst[0] = 1.3983553 * r - 0.3983553 * g;
                 dst[1] = g;
                 dst[2] = -0.0429290 * g + 1.0429290 * b;
-            }
-            Ok(out)
+            }))
         }
         DetectedColorSpace::Rec2020 => {
             // Standard BT.2020 transfer -> Linear sRGB D65 matrix
-            let mut out = vec![0.0_f32; src_rgb_normalized.len()];
-            for (dst, src) in out.chunks_exact_mut(3).zip(src_rgb_normalized.chunks_exact(3)) {
+            Ok(par_map_rgb(src_rgb_normalized, |src, dst| {
                 let r = srgb_to_linear(src[0]);
                 let g = srgb_to_linear(src[1]);
                 let b = srgb_to_linear(src[2]);
                 dst[0] = 1.660491 * r - 0.587641 * g - 0.072850 * b;
                 dst[1] = -0.124550 * r + 1.132900 * g - 0.008349 * b;
                 dst[2] = -0.018151 * r - 0.100579 * g + 1.118730 * b;
-            }
-            Ok(out)
+            }))
         }
-        _ => Ok(src_rgb_normalized.iter().map(|&v| srgb_to_linear(v)).collect()),
+        _ => Ok(src_rgb_normalized.par_iter().map(|&v| srgb_to_linear(v)).collect()),
     }
 }
 
@@ -188,7 +203,7 @@ pub fn convert_linear_srgb_to_output_rgb_f32(
     fallback_profile: OutputColorProfile,
 ) -> Vec<f32> {
     if target_icc_bytes.is_none() && fallback_profile == OutputColorProfile::Srgb {
-        return linear_rgb.iter().map(|&v| linear_to_srgb_clamped(v)).collect();
+        return linear_rgb.par_iter().map(|&v| linear_to_srgb_clamped(v)).collect();
     }
 
     let dst_profile = target_icc_bytes
@@ -208,21 +223,28 @@ pub fn convert_linear_srgb_to_output_rgb_f32(
         opts,
     ) {
         // Keep finite extended-range values intact so Display P3 / Adobe RGB round-trips cleanly!
-        let sanitized_in: Vec<f32> = linear_rgb
-            .iter()
-            .map(|&v| if v.is_finite() { v.clamp(-2.0, 4.0) } else { 0.0 })
-            .collect();
-        let mut out = vec![0.0_f32; sanitized_in.len()];
-        if transform.transform(&sanitized_in, &mut out).is_ok() {
-            for v in &mut out {
-                *v = v.clamp(0.0, 1.0);
-            }
+        let mut out = vec![0.0_f32; linear_rgb.len()];
+        let converted = out
+            .par_chunks_mut(PAR_BLOCK)
+            .zip(linear_rgb.par_chunks(PAR_BLOCK))
+            .try_for_each(|(dst, src)| {
+                let sanitized: Vec<f32> = src
+                    .iter()
+                    .map(|&v| if v.is_finite() { v.clamp(-2.0, 4.0) } else { 0.0 })
+                    .collect();
+                transform.transform(&sanitized, dst)?;
+                for v in dst.iter_mut() {
+                    *v = v.clamp(0.0, 1.0);
+                }
+                Ok::<(), moxcms::CmsError>(())
+            });
+        if converted.is_ok() {
             return out;
         }
     }
 
     // Safe fallback to exact sRGB OETF
-    linear_rgb.iter().map(|&v| linear_to_srgb_clamped(v)).collect()
+    linear_rgb.par_iter().map(|&v| linear_to_srgb_clamped(v)).collect()
 }
 
 /// Loads an ICC profile file from disk (e.g. Windows monitor .icm/.icc profile) if valid.

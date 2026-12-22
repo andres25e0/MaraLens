@@ -1,12 +1,13 @@
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageDecoder, ImageReader};
-use rawler::decoders::RawDecodeParams;
+use rawler::decoders::{RawDecodeParams, RawMetadata};
 use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
 use rawler::rawsource::RawSource;
 use rayon::prelude::*;
@@ -44,6 +45,148 @@ fn apply_exif_to_dynamic(img: DynamicImage, orient: u16) -> DynamicImage {
         7 => img.rotate270().fliph(),
         8 => img.rotate270(),
         _ => img,
+    }
+}
+
+/// True when the raster carries more than 8 bits per channel (grayscale included).
+fn is_high_precision(img: &DynamicImage) -> bool {
+    matches!(
+        img,
+        DynamicImage::ImageLuma16(_)
+            | DynamicImage::ImageLumaA16(_)
+            | DynamicImage::ImageRgb16(_)
+            | DynamicImage::ImageRgba16(_)
+            | DynamicImage::ImageRgb32F(_)
+            | DynamicImage::ImageRgba32F(_)
+    )
+}
+
+/// Shrinks to fit `max_dim` keeping aspect ratio; never enlarges.
+fn shrink_to_fit(img: DynamicImage, max_dim: u32) -> DynamicImage {
+    if img.width().max(img.height()) > max_dim {
+        img.resize(max_dim, max_dim, FilterType::Triangle)
+    } else {
+        img
+    }
+}
+
+/// Splits an 8-bit raster into RGB floats (through `map`) and optional [0, 1] alpha.
+fn raster8_to_f32<F>(img: &DynamicImage, with_alpha: bool, map: F) -> (Vec<f32>, Option<Vec<f32>>)
+where
+    F: Fn(u8) -> f32 + Sync,
+{
+    if !with_alpha {
+        let rgb8 = img.to_rgb8();
+        return (rgb8.as_raw().par_iter().map(|&v| map(v)).collect(), None);
+    }
+    let rgba = img.to_rgba8();
+    let raw = rgba.as_raw();
+    let px_count = raw.len() / 4;
+    let mut rgb = vec![0.0_f32; px_count * 3];
+    let mut alpha = vec![1.0_f32; px_count];
+    rgb.par_chunks_mut(3)
+        .zip(alpha.par_iter_mut())
+        .zip(raw.par_chunks(4))
+        .for_each(|((dst, a_slot), px)| {
+            dst[0] = map(px[0]);
+            dst[1] = map(px[1]);
+            dst[2] = map(px[2]);
+            *a_slot = px[3] as f32 / 255.0;
+        });
+    (rgb, Some(alpha))
+}
+
+/// Opens a camera RAW. With `headers_only` the sensor data is not decompressed, so only the
+/// dimensions, crop areas and camera identity of the returned image are meaningful.
+fn open_raw(
+    path: &Path,
+    headers_only: bool,
+) -> EngineResult<(rawler::RawImage, Option<RawMetadata>)> {
+    let to_engine_error = |msg: String| {
+        if msg.to_lowercase().contains("unsupported") {
+            EngineError::UnsupportedRaw { detail: msg }
+        } else {
+            EngineError::CorruptedFile { detail: msg }
+        }
+    };
+    let source = RawSource::new(path).map_err(|e| to_engine_error(e.to_string()))?;
+    let params = RawDecodeParams::default();
+    let image = rawler::global_loader()
+        .decode(&source, &params, headers_only)
+        .map_err(|e| to_engine_error(e.to_string()))?;
+    let metadata = catch_unwind(AssertUnwindSafe(|| {
+        rawler::get_decoder(&source).ok()?.raw_metadata(&source, &params).ok()
+    }))
+    .ok()
+    .flatten();
+    Ok((image, metadata))
+}
+
+/// Orientation of a RAW: `RawImage::orientation` is always `Normal` in rawler 0.7, and containers such as
+/// CR3 or RAF are not readable by the generic EXIF parser, so fall back to rawler's own metadata.
+fn resolve_raw_orientation(hint: u16, metadata: Option<&RawMetadata>) -> u16 {
+    if hint != 1 {
+        return hint;
+    }
+    metadata
+        .and_then(|m| m.exif.orientation)
+        .filter(|v| (1..=8).contains(v))
+        .unwrap_or(1)
+}
+
+/// EXIF stores dates as `YYYY:MM:DD hh:mm:ss`; the catalog filters and sorts by `YYYY-MM-DD`.
+fn normalize_exif_date(raw: &str) -> String {
+    raw.trim().replacen(':', "-", 2)
+}
+
+/// Dimensions of the developed photo (same crop `decode_raw_linear` applies), not of the whole sensor.
+fn developed_raw_dims(raw: &rawler::RawImage) -> (u32, u32) {
+    raw.crop_area
+        .or(raw.active_area)
+        .map(|area| (area.d.w as u32, area.d.h as u32))
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .unwrap_or((raw.width as u32, raw.height as u32))
+}
+
+fn raw_decoded_metadata(
+    format: ImageFormatKind,
+    (width, height): (u32, u32),
+    hints: &ExifColorHints,
+    raw: &rawler::RawImage,
+    raw_meta: Option<&RawMetadata>,
+) -> DecodedMetadata {
+    let non_empty = |s: &str| (!s.is_empty()).then(|| s.to_string());
+    let make = hints.camera_make.clone().or_else(|| non_empty(&raw.make));
+    let model = hints.camera_model.clone().or_else(|| {
+        format_camera_display(make.as_deref(), non_empty(&raw.model).as_deref())
+    });
+    let archetype = CameraMakeArchetype::detect(make.as_deref(), model.as_deref());
+    let icc_label = if archetype != CameraMakeArchetype::Generic {
+        format!("RAW Lineal ({}) -> RGB lineal", archetype.label())
+    } else {
+        "Cámara RAW -> RGB lineal sRGB".to_string()
+    };
+    DecodedMetadata {
+        format,
+        width,
+        height,
+        exif_orientation: resolve_raw_orientation(hints.orientation, raw_meta),
+        captured_at: hints.captured_at.clone().or_else(|| {
+            raw_meta.and_then(|m| {
+                m.exif.date_time_original.clone().or_else(|| m.exif.create_date.clone())
+            })
+            .map(|raw_date| normalize_exif_date(&raw_date))
+        }),
+        has_alpha: false,
+        icc_profile_name: Some(icc_label),
+        assumed_srgb_warning: false,
+        is_raw: true,
+        camera_model: model,
+        camera_wb_kelvin_hint: Some(5500),
+        camera_make: make,
+        camera_archetype: archetype,
+        detected_color_space: DetectedColorSpace::CameraRawLinear,
+        has_hdr_gain_map: hints.has_hdr_gain_map,
     }
 }
 
@@ -658,66 +801,16 @@ pub fn inspect_photo(path: &Path) -> EngineResult<(DecodedMetadata, String)> {
     let hints = read_exif_and_color_hints(path);
 
     if format.is_raw() {
-        let raw_img = rawler::decode_file(path).map_err(|e| {
-            let msg = e.to_string();
-            if msg.to_lowercase().contains("unsupported") {
-                EngineError::UnsupportedRaw { detail: msg }
-            } else {
-                EngineError::CorruptedFile { detail: msg }
-            }
-        })?;
-        let width = raw_img.width as u32;
-        let height = raw_img.height as u32;
-        check_dimension_bounds(width, height)?;
-        let raw_orient = rawler_orientation_to_exif(raw_img.orientation);
-        let final_orient = if hints.orientation != 1 {
-            hints.orientation
-        } else {
-            raw_orient
-        };
-        let make = hints.camera_make.or_else(|| {
-            if raw_img.make.is_empty() {
-                None
-            } else {
-                Some(raw_img.make.clone())
-            }
-        });
-        let raw_model_opt = if raw_img.model.is_empty() {
-            None
-        } else {
-            Some(raw_img.model.as_str())
-        };
-        let model = hints
-            .camera_model
-            .or_else(|| format_camera_display(make.as_deref(), raw_model_opt));
-        let archetype = CameraMakeArchetype::detect(make.as_deref(), model.as_deref());
-        let icc_label = if archetype != CameraMakeArchetype::Generic {
-            format!("RAW Lineal ({}) -> RGB lineal", archetype.label())
-        } else {
-            "Cámara RAW -> RGB lineal sRGB".to_string()
-        };
+        let (raw_img, raw_meta) = open_raw(path, true)?;
+        let dims = developed_raw_dims(&raw_img);
+        check_dimension_bounds(dims.0, dims.1)?;
         Ok((
-            DecodedMetadata {
-                format,
-                width,
-                height,
-                exif_orientation: final_orient,
-                captured_at: hints.captured_at,
-                has_alpha: false,
-                icc_profile_name: Some(icc_label),
-                assumed_srgb_warning: false,
-                is_raw: true,
-                camera_model: model,
-                camera_wb_kelvin_hint: Some(5500),
-                camera_make: make,
-                camera_archetype: archetype,
-                detected_color_space: DetectedColorSpace::CameraRawLinear,
-                has_hdr_gain_map: hints.has_hdr_gain_map,
-            },
+            raw_decoded_metadata(format, dims, &hints, &raw_img, raw_meta.as_ref()),
             fingerprint,
         ))
     } else if format == ImageFormatKind::WicHeifAvif {
-        let img = decode_via_windows_wic(path, &hints)?;
+        // Pixels are still decoded (that is what proves the Windows codec is installed), but not linearized.
+        let img = decode_via_windows_wic(path, &hints, false)?;
         Ok((img.metadata, fingerprint))
     } else {
         let (width, height, has_alpha, icc_bytes) = probe_raster_header(path, format)?;
@@ -870,176 +963,208 @@ fn probe_raster_header(
 /// Uses RAW embedded previews (~8 ms) and 8-bit fast resize (~15 ms) instead of 240 MB 20 MP linear decodes!
 pub fn decode_fast_thumbnail_rgb8(path: &Path, max_dim: u32) -> EngineResult<(u32, u32, Vec<u8>)> {
     let format = detect_and_validate_format(path)?;
-    let (exif_orientation, _, _) = read_exif_summary(path);
 
     if format.is_raw() {
         // Try instant camera-embedded JPEG preview / thumbnail before doing full Bayer demosaic!
-        if let Ok(rawfile) = RawSource::new(path) {
-            if let Ok(dec) = rawler::get_decoder(&rawfile) {
-                let params = RawDecodeParams::default();
-                let embedded = dec
-                    .preview_image(&rawfile, &params)
-                    .ok()
-                    .flatten()
-                    .or_else(|| dec.thumbnail_image(&rawfile, &params).ok().flatten());
-                if let Some(dyn_img) = embedded {
-                    let oriented = apply_exif_to_dynamic(dyn_img, exif_orientation);
-                    let thumb = oriented.resize(max_dim, max_dim, FilterType::Triangle).to_rgb8();
-                    let (w, h) = thumb.dimensions();
-                    return Ok((w, h, thumb.into_raw()));
-                }
-            }
+        if let Some((embedded, orientation)) = embedded_raw_preview(path) {
+            let thumb =
+                apply_exif_to_dynamic(shrink_to_fit(embedded, max_dim), orientation).to_rgb8();
+            let (w, h) = thumb.dimensions();
+            return Ok((w, h, thumb.into_raw()));
         }
-        // Fallback: linear RAW develop -> oriented -> downscale
-        let lin = decode_to_linear_preview(path, max_dim)?;
-        let rgb8: Vec<u8> = lin
-            .rgb
-            .par_iter()
-            .map(|&v| (crate::color::linear_to_srgb_clamped(v) * 255.0).round() as u8)
-            .collect();
-        return Ok((lin.width, lin.height, rgb8));
     }
 
-    if matches!(format, ImageFormatKind::WicHeifAvif | ImageFormatKind::Exr | ImageFormatKind::Hdr) {
-        let lin = decode_to_linear_preview(path, max_dim)?;
-        let rgb8: Vec<u8> = lin
-            .rgb
-            .par_iter()
-            .map(|&v| (crate::color::linear_to_srgb_clamped(v) * 255.0).round() as u8)
-            .collect();
-        return Ok((lin.width, lin.height, rgb8));
-    }
+    // Everything else goes through the same color-managed preview the viewport uses, so Display P3 and
+    // Adobe RGB thumbnails match the developed photo.
+    let lin = decode_to_linear_preview(path, max_dim)?;
+    let rgb8: Vec<u8> = lin
+        .rgb
+        .par_iter()
+        .map(|&v| (crate::color::linear_to_srgb_clamped(v) * 255.0).round() as u8)
+        .collect();
+    Ok((lin.width, lin.height, rgb8))
+}
 
-    let dyn_img = decode_dynamic_raster(path, format)?;
-    let oriented = apply_exif_to_dynamic(dyn_img, exif_orientation);
-    let thumb = oriented.resize(max_dim, max_dim, FilterType::Triangle).to_rgb8();
-    let (w, h) = thumb.dimensions();
-    Ok((w, h, thumb.into_raw()))
+/// Camera-embedded JPEG preview of a RAW plus the orientation it must be shown with.
+fn embedded_raw_preview(path: &Path) -> Option<(DynamicImage, u16)> {
+    let hint = read_exif_summary(path).0;
+    // rawler can panic on malformed files; a thumbnail worker must survive that.
+    catch_unwind(AssertUnwindSafe(|| {
+        let source = RawSource::new(path).ok()?;
+        let decoder = rawler::get_decoder(&source).ok()?;
+        let params = RawDecodeParams::default();
+        let image = decoder
+            .preview_image(&source, &params)
+            .ok()
+            .flatten()
+            .or_else(|| decoder.thumbnail_image(&source, &params).ok().flatten())?;
+        let metadata = decoder.raw_metadata(&source, &params).ok();
+        Some((image, resolve_raw_orientation(hint, metadata.as_ref())))
+    }))
+    .ok()
+    .flatten()
 }
 
 /// Fast EXIF-oriented linear preview decoder capped at `max_long_edge` (e.g. 1600 px).
-/// For standard 8-bit JPEGs/PNGs/WebPs without custom ICC, resizes in 8-bit BEFORE linearizing,
-/// cutting RAM by ~10x and load time by ~12x! Returned `metadata.exif_orientation` is baked to 1.
+/// 8-bit rasters are resized BEFORE linearizing / color-managing, cutting RAM by ~10x and load time by ~12x! Returned `metadata.exif_orientation` is baked to 1.
 pub fn decode_to_linear_preview(path: &Path, max_long_edge: u32) -> EngineResult<LinearImage> {
-    let started = Instant::now();
     let format = detect_and_validate_format(path)?;
     let hints = read_exif_and_color_hints(path);
 
-    // Fast path for standard 8-bit sRGB rasters (JPEG/PNG/WebP/BMP/GIF/TGA/QOI) WITHOUT custom ICC
-    // or wide-gamut EXIF/P3 color spaces (Adobe RGB R03 & Display P3 go through full moxcms accuracy!)
-    if !format.is_raw()
-        && !matches!(
+    // Fast path for 8-bit rasters (JPEG/PNG/WebP/BMP/GIF/TGA/QOI): only the resized pixels are color-managed.
+    let raster_probe = if format.is_raw()
+        || matches!(
             format,
             ImageFormatKind::WicHeifAvif | ImageFormatKind::Exr | ImageFormatKind::Hdr
-        )
-    {
-        let (probe_w, probe_h, has_alpha_header, icc_bytes) = probe_raster_header(path, format)?;
+        ) {
+        None
+    } else {
+        Some(probe_raster_header(path, format)?)
+    };
+    if let Some((probe_w, probe_h, has_alpha_header, icc_bytes)) = raster_probe {
         check_dimension_bounds(probe_w, probe_h)?;
-        let has_custom_icc = icc_bytes.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
-        let is_wide_inferred = hints
-            .inferred_color_space
-            .map(|s| s.is_wide_gamut())
-            .unwrap_or(false);
-
-        if !has_custom_icc && !is_wide_inferred {
-            let dyn_img = decode_dynamic_raster(path, format)?;
-            let is_8bit = !matches!(
-                dyn_img,
-                DynamicImage::ImageRgb16(_)
-                    | DynamicImage::ImageRgba16(_)
-                    | DynamicImage::ImageRgb32F(_)
-                    | DynamicImage::ImageRgba32F(_)
-            );
-            if is_8bit {
-                let oriented = apply_exif_to_dynamic(dyn_img, hints.orientation);
-                let (ow, oh) = (oriented.width(), oriented.height());
-                let resized = if ow.max(oh) > max_long_edge {
-                    oriented.resize(max_long_edge, max_long_edge, FilterType::Triangle)
-                } else {
-                    oriented
-                };
-                let w = resized.width();
-                let h = resized.height();
-                let lut = srgb_u8_to_linear_lut();
-
-                let (rgb, alpha) = if has_alpha_header || resized.color().has_alpha() {
-                    let rgba = resized.to_rgba8();
-                    let raw = rgba.as_raw();
-                    let px = (w as usize) * (h as usize);
-                    let mut out_rgb = vec![0.0_f32; px * 3];
-                    let mut out_a = vec![1.0_f32; px];
-                    out_rgb
-                        .par_chunks_mut(3)
-                        .zip(out_a.par_iter_mut())
-                        .enumerate()
-                        .for_each(|(i, (dst, a_slot))| {
-                            let s = i * 4;
-                            dst[0] = lut[raw[s] as usize];
-                            dst[1] = lut[raw[s + 1] as usize];
-                            dst[2] = lut[raw[s + 2] as usize];
-                            *a_slot = raw[s + 3] as f32 / 255.0;
-                        });
-                    (out_rgb, Some(out_a))
-                } else {
-                    let rgb8 = resized.to_rgb8();
-                    let raw = rgb8.as_raw();
-                    let out_rgb: Vec<f32> = raw.par_iter().map(|&v| lut[v as usize]).collect();
-                    (out_rgb, None)
-                };
-
-                let (icc_name, det_space, warn) =
-                    resolve_raster_color_identity(format, None, &hints);
-
-                return Ok(LinearImage {
-                    width: w,
-                    height: h,
-                    rgb,
-                    alpha,
-                    metadata: DecodedMetadata {
-                        format,
-                        width: w,
-                        height: h,
-                        exif_orientation: 1, // Already oriented!
-                        captured_at: hints.captured_at,
-                        has_alpha: has_alpha_header,
-                        icc_profile_name: Some(icc_name),
-                        assumed_srgb_warning: warn,
-                        is_raw: false,
-                        camera_model: hints.camera_model,
-                        camera_wb_kelvin_hint: None,
-                        camera_make: hints.camera_make,
-                        camera_archetype: hints.camera_archetype,
-                        detected_color_space: det_space,
-                        has_hdr_gain_map: hints.has_hdr_gain_map,
-                    },
-                });
-            }
+        let dyn_img = decode_dynamic_raster(path, format)?;
+        if !is_high_precision(&dyn_img) {
+            let small =
+                apply_exif_to_dynamic(shrink_to_fit(dyn_img, max_long_edge), hints.orientation);
+            let (width, height) = (small.width(), small.height());
+            let with_alpha = has_alpha_header || small.color().has_alpha();
+            let mut meta = raster_metadata(format, (width, height), &hints, has_alpha_header);
+            meta.exif_orientation = 1; // Already oriented!
+            return Ok(linear_from_raster8(
+                &small,
+                with_alpha,
+                icc_bytes.as_deref(),
+                &hints,
+                meta,
+            ));
         }
+        return Ok(shrink_and_orient(
+            linear_from_raster(dyn_img, format, has_alpha_header, icc_bytes.as_deref(), &hints)?,
+            max_long_edge,
+        ));
     }
 
-    // Full accuracy path (ICC-tagged, 16-bit, HDR/EXR, WIC HEIC/AVIF, RAW): decode, orient once, downscale, drop full!
-    let full = decode_to_linear(path)?;
-    let oriented = crate::pipeline::apply_exif_orientation(&full);
-    drop(full);
-    let (pw, ph, prgb, palpha) = crate::pipeline::downscale_linear(
-        oriented.width,
-        oriented.height,
-        &oriented.rgb,
-        oriented.alpha.as_deref(),
-        max_long_edge,
-    );
-    let mut meta = oriented.metadata;
-    meta.width = pw;
-    meta.height = ph;
-    meta.exif_orientation = 1;
-    let _ = started;
-    Ok(LinearImage {
-        width: pw,
-        height: ph,
-        rgb: prgb,
-        alpha: palpha,
-        metadata: meta,
-    })
+    // Full accuracy path (HDR/EXR, WIC HEIC/AVIF, RAW): decode, downscale, orient once, drop full!
+    Ok(shrink_and_orient(decode_to_linear(path)?, max_long_edge))
+}
+
+/// Downscales first (the cheap order) and then bakes the EXIF orientation into the pixels.
+fn shrink_and_orient(full: LinearImage, max_long_edge: u32) -> LinearImage {
+    let small = if full.width.max(full.height) > max_long_edge && max_long_edge > 0 {
+        let (width, height, rgb, alpha) = crate::pipeline::downscale_linear(
+            full.width,
+            full.height,
+            &full.rgb,
+            full.alpha.as_deref(),
+            max_long_edge,
+        );
+        let mut metadata = full.metadata;
+        metadata.width = width;
+        metadata.height = height;
+        LinearImage { width, height, rgb, alpha, metadata }
+    } else {
+        full
+    };
+    let mut oriented = crate::pipeline::into_exif_oriented(small);
+    oriented.metadata.exif_orientation = 1;
+    oriented
+}
+
+/// Raster metadata whose color fields are filled in later by the linearization step.
+fn raster_metadata(
+    format: ImageFormatKind,
+    (width, height): (u32, u32),
+    hints: &ExifColorHints,
+    has_alpha: bool,
+) -> DecodedMetadata {
+    DecodedMetadata {
+        format,
+        width,
+        height,
+        exif_orientation: hints.orientation,
+        captured_at: hints.captured_at.clone(),
+        has_alpha,
+        icc_profile_name: None,
+        assumed_srgb_warning: false,
+        is_raw: false,
+        camera_model: hints.camera_model.clone(),
+        camera_wb_kelvin_hint: None,
+        camera_make: hints.camera_make.clone(),
+        camera_archetype: hints.camera_archetype,
+        detected_color_space: DetectedColorSpace::Srgb,
+        has_hdr_gain_map: hints.has_hdr_gain_map,
+    }
+}
+
+/// Linearizes an 8-bit raster. Plain sRGB uses the exact 256-entry LUT; ICC-tagged or wide-gamut
+/// images are color-managed.
+fn linear_from_raster8(
+    img: &DynamicImage,
+    with_alpha: bool,
+    icc_bytes: Option<&[u8]>,
+    hints: &ExifColorHints,
+    mut metadata: DecodedMetadata,
+) -> LinearImage {
+    let has_icc = icc_bytes.is_some_and(|b| !b.is_empty());
+    let is_wide = hints.inferred_color_space.is_some_and(|s| s.is_wide_gamut());
+    let (rgb, alpha) = if has_icc || is_wide {
+        let (encoded, alpha) = raster8_to_f32(img, with_alpha, |v| v as f32 / 255.0);
+        (linearize_encoded_rgb(encoded, icc_bytes, hints, &mut metadata), alpha)
+    } else {
+        let (label, space, warn) = resolve_raster_color_identity(metadata.format, None, hints);
+        metadata.icc_profile_name = Some(label);
+        metadata.detected_color_space = space;
+        metadata.assumed_srgb_warning = warn;
+        let lut = srgb_u8_to_linear_lut();
+        raster8_to_f32(img, with_alpha, |v| lut[v as usize])
+    };
+    LinearImage {
+        width: metadata.width,
+        height: metadata.height,
+        rgb,
+        alpha,
+        metadata,
+    }
+}
+
+/// Converts encoded RGB into the linear working space and records the color identity in `metadata`.
+fn linearize_encoded_rgb(
+    encoded_rgb: Vec<f32>,
+    icc_bytes: Option<&[u8]>,
+    hints: &ExifColorHints,
+    metadata: &mut DecodedMetadata,
+) -> Vec<f32> {
+    let srgb_fallback =
+        |encoded: &[f32]| -> Vec<f32> { encoded.par_iter().map(|&v| srgb_to_linear(v)).collect() };
+
+    // OpenEXR & Radiance HDR are ALREADY in scene-referred linear float RGB!
+    let icc_bytes = icc_bytes.filter(|b| !b.is_empty());
+    let (label, space, warn) =
+        resolve_raster_color_identity(metadata.format, icc_bytes, hints);
+    let converted = if matches!(metadata.format, ImageFormatKind::Exr | ImageFormatKind::Hdr) {
+        Some(encoded_rgb)
+    } else if let Some(bytes) = icc_bytes {
+        match convert_icc_to_linear_srgb_rgb_f32(bytes, &encoded_rgb) {
+            Ok(linear) => Some(linear),
+            Err(_) => {
+                metadata.icc_profile_name = Some("sRGB (respaldo por ICC inválido)".into());
+                metadata.detected_color_space = DetectedColorSpace::Srgb;
+                metadata.assumed_srgb_warning = true;
+                return srgb_fallback(&encoded_rgb);
+            }
+        }
+    } else if space.is_wide_gamut() {
+        convert_detected_space_to_linear_srgb_rgb_f32(space, &encoded_rgb)
+            .ok()
+            .or_else(|| Some(srgb_fallback(&encoded_rgb)))
+    } else {
+        Some(srgb_fallback(&encoded_rgb))
+    };
+    metadata.icc_profile_name = Some(label);
+    metadata.detected_color_space = space;
+    metadata.assumed_srgb_warning = warn;
+    converted.unwrap_or_default()
 }
 
 fn decode_dynamic_raster(path: &Path, format: ImageFormatKind) -> EngineResult<DynamicImage> {
@@ -1099,7 +1224,7 @@ pub fn decode_to_linear(path: &Path) -> EngineResult<LinearImage> {
     let img = if format.is_raw() {
         decode_raw_linear(path, format, &hints, started)?
     } else if format == ImageFormatKind::WicHeifAvif {
-        decode_via_windows_wic(path, &hints)?
+        decode_via_windows_wic(path, &hints, true)?
     } else {
         decode_raster_linear(path, format, &hints, started)?
     };
@@ -1119,6 +1244,7 @@ pub fn decode_to_linear(path: &Path) -> EngineResult<LinearImage> {
 fn decode_via_windows_wic(
     path: &Path,
     hints: &ExifColorHints,
+    linearize: bool,
 ) -> EngineResult<LinearImage> {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;
@@ -1233,18 +1359,20 @@ fn decode_via_windows_wic(
             })?;
 
         let px_count = (w as usize) * (h as usize);
-        let mut encoded_rgb = Vec::with_capacity(px_count * 3);
-        let mut has_any_trans = false;
-        let mut alpha = Vec::with_capacity(px_count);
-        for chunk in rgba.chunks_exact(4) {
-            encoded_rgb.push(chunk[0] as f32 / 255.0);
-            encoded_rgb.push(chunk[1] as f32 / 255.0);
-            encoded_rgb.push(chunk[2] as f32 / 255.0);
-            if chunk[3] < 255 {
-                has_any_trans = true;
-            }
-            alpha.push(chunk[3] as f32 / 255.0);
-        }
+        let has_any_trans = rgba.par_chunks_exact(4).any(|px| px[3] < 255);
+        // Inspection only needs the color identity, so a single pixel is enough to resolve it.
+        let color_px = if linearize { px_count } else { 1 };
+        let mut encoded_rgb = vec![0.0_f32; color_px * 3];
+        encoded_rgb
+            .par_chunks_exact_mut(3)
+            .zip(rgba.par_chunks_exact(4))
+            .for_each(|(dst, px)| {
+                dst[0] = px[0] as f32 / 255.0;
+                dst[1] = px[1] as f32 / 255.0;
+                dst[2] = px[2] as f32 / 255.0;
+            });
+        let alpha: Option<Vec<f32>> = (has_any_trans && linearize)
+            .then(|| rgba.par_chunks_exact(4).map(|px| px[3] as f32 / 255.0).collect());
 
         let (rgb, icc_name, detected_space) = if let Some(ref icc) = wic_icc_bytes {
             let desc = describe_icc_profile(icc).unwrap_or_else(|| "Perfil ICC (WIC)".into());
@@ -1287,7 +1415,7 @@ fn decode_via_windows_wic(
             width: w,
             height: h,
             rgb,
-            alpha: if has_any_trans { Some(alpha) } else { None },
+            alpha,
             metadata: DecodedMetadata {
                 format: ImageFormatKind::WicHeifAvif,
                 width: w,
@@ -1313,6 +1441,7 @@ fn decode_via_windows_wic(
 fn decode_via_windows_wic(
     _path: &Path,
     _hints: &ExifColorHints,
+    _linearize: bool,
 ) -> EngineResult<LinearImage> {
     Err(EngineError::InvalidFormat {
         detail: "El decodificador WIC de HEIF/AVIF solo está disponible en Windows".into(),
@@ -1327,14 +1456,7 @@ fn decode_raw_linear(
     hints: &ExifColorHints,
     started: Instant,
 ) -> EngineResult<LinearImage> {
-    let raw_img = rawler::decode_file(path).map_err(|e| {
-        let msg = e.to_string();
-        if msg.to_lowercase().contains("unsupported") {
-            EngineError::UnsupportedRaw { detail: msg }
-        } else {
-            EngineError::CorruptedFile { detail: msg }
-        }
-    })?;
+    let (raw_img, raw_meta) = open_raw(path, false)?;
 
     check_dimension_bounds(raw_img.width as u32, raw_img.height as u32)?;
     if started.elapsed() > MAX_DECODE_DURATION {
@@ -1366,25 +1488,17 @@ fn decode_raw_linear(
             let w = dim.w as u32;
             let h = dim.h as u32;
             check_dimension_bounds(w, h)?;
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in &c2d.data {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
-            (w, h, rgb)
+            (w, h, c2d.data.into_flattened())
         }
         Intermediate::FourColor(c2d) => {
             let dim = c2d.dim();
             let w = dim.w as u32;
             let h = dim.h as u32;
             check_dimension_bounds(w, h)?;
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for px in &c2d.data {
-                rgb.push(px[0]);
-                rgb.push(px[1]);
-                rgb.push(px[2]);
-            }
+            let mut rgb = vec![0.0_f32; c2d.data.len() * 3];
+            rgb.par_chunks_exact_mut(3)
+                .zip(c2d.data.par_iter())
+                .for_each(|(dst, px)| dst.copy_from_slice(&px[..3]));
             (w, h, rgb)
         }
         Intermediate::Monochrome(mono) => {
@@ -1392,43 +1506,12 @@ fn decode_raw_linear(
             let w = dim.w as u32;
             let h = dim.h as u32;
             check_dimension_bounds(w, h)?;
-            let mut rgb = Vec::with_capacity((w as usize) * (h as usize) * 3);
-            for &v in &mono.data {
-                rgb.push(v);
-                rgb.push(v);
-                rgb.push(v);
-            }
+            let mut rgb = vec![0.0_f32; mono.data.len() * 3];
+            rgb.par_chunks_exact_mut(3)
+                .zip(mono.data.par_iter())
+                .for_each(|(dst, &v)| dst.fill(v));
             (w, h, rgb)
         }
-    };
-
-    let raw_orient = rawler_orientation_to_exif(raw_img.orientation);
-    let final_orient = if hints.orientation != 1 {
-        hints.orientation
-    } else {
-        raw_orient
-    };
-    let make = hints.camera_make.clone().or_else(|| {
-        if raw_img.make.is_empty() {
-            None
-        } else {
-            Some(raw_img.make.clone())
-        }
-    });
-    let raw_model_opt = if raw_img.model.is_empty() {
-        None
-    } else {
-        Some(raw_img.model.as_str())
-    };
-    let model = hints
-        .camera_model
-        .clone()
-        .or_else(|| format_camera_display(make.as_deref(), raw_model_opt));
-    let archetype = CameraMakeArchetype::detect(make.as_deref(), model.as_deref());
-    let icc_label = if archetype != CameraMakeArchetype::Generic {
-        format!("RAW Lineal ({}) -> RGB lineal", archetype.label())
-    } else {
-        "Cámara RAW -> RGB lineal sRGB".to_string()
     };
 
     Ok(LinearImage {
@@ -1436,23 +1519,13 @@ fn decode_raw_linear(
         height,
         rgb,
         alpha: None,
-        metadata: DecodedMetadata {
+        metadata: raw_decoded_metadata(
             format,
-            width,
-            height,
-            exif_orientation: final_orient,
-            captured_at: hints.captured_at.clone(),
-            has_alpha: false,
-            icc_profile_name: Some(icc_label),
-            assumed_srgb_warning: false,
-            is_raw: true,
-            camera_model: model,
-            camera_wb_kelvin_hint: Some(5500),
-            camera_make: make,
-            camera_archetype: archetype,
-            detected_color_space: DetectedColorSpace::CameraRawLinear,
-            has_hdr_gain_map: hints.has_hdr_gain_map,
-        },
+            (width, height),
+            hints,
+            &raw_img,
+            raw_meta.as_ref(),
+        ),
     })
 }
 
@@ -1473,222 +1546,48 @@ fn decode_raster_linear(
         });
     }
 
-    let width = dyn_img.width();
-    let height = dyn_img.height();
+    linear_from_raster(dyn_img, format, has_alpha_header, icc_bytes.as_deref(), hints)
+}
+
+/// Full-resolution linearization of an already decoded raster of any bit depth.
+fn linear_from_raster(
+    dyn_img: DynamicImage,
+    format: ImageFormatKind,
+    has_alpha_header: bool,
+    icc_bytes: Option<&[u8]>,
+    hints: &ExifColorHints,
+) -> EngineResult<LinearImage> {
+    let (width, height) = (dyn_img.width(), dyn_img.height());
     check_dimension_bounds(width, height)?;
+    let mut metadata = raster_metadata(format, (width, height), hints, has_alpha_header);
 
-    // OpenEXR & Radiance HDR are ALREADY in scene-referred linear float RGB!
     let already_linear_hdr = matches!(format, ImageFormatKind::Exr | ImageFormatKind::Hdr);
-    let has_custom_icc = icc_bytes.as_ref().map(|b| !b.is_empty()).unwrap_or(false);
-    let is_wide_inferred = hints
-        .inferred_color_space
-        .map(|s| s.is_wide_gamut())
-        .unwrap_or(false);
-
-    // Ultra-fast parallel 256-entry LUT direct path for 8-bit sRGB rasters without custom ICC or wide gamut!
-    if !already_linear_hdr && !has_custom_icc && !is_wide_inferred {
-        let is_8bit = !matches!(
-            dyn_img,
-            DynamicImage::ImageRgb16(_)
-                | DynamicImage::ImageRgba16(_)
-                | DynamicImage::ImageRgb32F(_)
-                | DynamicImage::ImageRgba32F(_)
-        );
-        if is_8bit {
-            let lut = srgb_u8_to_linear_lut();
-            let (linear_rgb, alpha) = if has_alpha_header || dyn_img.color().has_alpha() {
-                let rgba = dyn_img.to_rgba8();
-                let raw = rgba.as_raw();
-                let px_count = (width as usize) * (height as usize);
-                let mut rgb = vec![0.0_f32; px_count * 3];
-                let mut a = vec![1.0_f32; px_count];
-                rgb.par_chunks_mut(3)
-                    .zip(a.par_iter_mut())
-                    .enumerate()
-                    .for_each(|(i, (dst, a_slot))| {
-                        let s = i * 4;
-                        dst[0] = lut[raw[s] as usize];
-                        dst[1] = lut[raw[s + 1] as usize];
-                        dst[2] = lut[raw[s + 2] as usize];
-                        *a_slot = raw[s + 3] as f32 / 255.0;
-                    });
-                (rgb, Some(a))
-            } else {
-                let rgb8 = dyn_img.to_rgb8();
-                let raw = rgb8.as_raw();
-                let rgb: Vec<f32> = raw.par_iter().map(|&v| lut[v as usize]).collect();
-                (rgb, None)
-            };
-            let (icc_name, det_space, warn) = resolve_raster_color_identity(format, None, hints);
-            return Ok(LinearImage {
-                width,
-                height,
-                rgb: linear_rgb,
-                alpha,
-                metadata: DecodedMetadata {
-                    format,
-                    width,
-                    height,
-                    exif_orientation: hints.orientation,
-                    captured_at: hints.captured_at.clone(),
-                    has_alpha: has_alpha_header,
-                    icc_profile_name: Some(icc_name),
-                    assumed_srgb_warning: warn,
-                    is_raw: false,
-                    camera_model: hints.camera_model.clone(),
-                    camera_wb_kelvin_hint: None,
-                    camera_make: hints.camera_make.clone(),
-                    camera_archetype: hints.camera_archetype,
-                    detected_color_space: det_space,
-                    has_hdr_gain_map: hints.has_hdr_gain_map,
-                },
-            });
-        }
+    if !already_linear_hdr && !is_high_precision(&dyn_img) {
+        let with_alpha = has_alpha_header || dyn_img.color().has_alpha();
+        return Ok(linear_from_raster8(&dyn_img, with_alpha, icc_bytes, hints, metadata));
     }
 
-    let (encoded_rgb, alpha) = match dyn_img {
-        DynamicImage::ImageRgb16(buf) => {
-            let rgb: Vec<f32> = buf.as_raw().par_iter().map(|&v| v as f32 / 65535.0).collect();
-            (rgb, None)
-        }
-        DynamicImage::ImageRgba16(buf) => {
-            let raw = buf.as_raw();
-            let px_count = (width as usize) * (height as usize);
-            let mut rgb = vec![0.0_f32; px_count * 3];
-            let mut a = vec![1.0_f32; px_count];
-            rgb.par_chunks_mut(3)
-                .zip(a.par_iter_mut())
-                .enumerate()
-                .for_each(|(i, (dst, a_slot))| {
-                    let s = i * 4;
-                    dst[0] = raw[s] as f32 / 65535.0;
-                    dst[1] = raw[s + 1] as f32 / 65535.0;
-                    dst[2] = raw[s + 2] as f32 / 65535.0;
-                    *a_slot = raw[s + 3] as f32 / 65535.0;
-                });
-            (rgb, Some(a))
-        }
-        DynamicImage::ImageRgb32F(buf) => (buf.into_raw(), None),
-        DynamicImage::ImageRgba32F(buf) => {
-            let raw = buf.into_raw();
-            let px_count = (width as usize) * (height as usize);
-            let mut rgb = Vec::with_capacity(px_count * 3);
-            let mut a = Vec::with_capacity(px_count);
-            for chunk in raw.chunks_exact(4) {
-                rgb.push(chunk[0]);
-                rgb.push(chunk[1]);
-                rgb.push(chunk[2]);
-                a.push(chunk[3].clamp(0.0, 1.0));
-            }
-            (rgb, Some(a))
-        }
-        other => {
-            if has_alpha_header || other.color().has_alpha() {
-                let rgba = other.to_rgba8();
-                let raw = rgba.as_raw();
-                let px_count = (width as usize) * (height as usize);
-                let mut rgb = vec![0.0_f32; px_count * 3];
-                let mut a = vec![1.0_f32; px_count];
-                rgb.par_chunks_mut(3)
-                    .zip(a.par_iter_mut())
-                    .enumerate()
-                    .for_each(|(i, (dst, a_slot))| {
-                        let s = i * 4;
-                        dst[0] = raw[s] as f32 / 255.0;
-                        dst[1] = raw[s + 1] as f32 / 255.0;
-                        dst[2] = raw[s + 2] as f32 / 255.0;
-                        *a_slot = raw[s + 3] as f32 / 255.0;
-                    });
-                (rgb, Some(a))
-            } else {
-                let rgb8 = other.to_rgb8();
-                let rgb: Vec<f32> = rgb8.as_raw().par_iter().map(|&v| v as f32 / 255.0).collect();
-                (rgb, None)
-            }
-        }
+    let split_rgba = |raw: &[f32]| -> (Vec<f32>, Option<Vec<f32>>) {
+        let mut rgb = vec![0.0_f32; raw.len() / 4 * 3];
+        rgb.par_chunks_exact_mut(3)
+            .zip(raw.par_chunks_exact(4))
+            .for_each(|(dst, px)| dst.copy_from_slice(&px[..3]));
+        let alpha = raw.par_chunks_exact(4).map(|px| px[3].clamp(0.0, 1.0)).collect();
+        (rgb, Some(alpha))
     };
-
-    let (linear_rgb, icc_profile_name, detected_space, assumed_srgb_warning) = if already_linear_hdr {
-        (
-            encoded_rgb,
-            Some("Lineal HDR / EXR".into()),
-            DetectedColorSpace::HdrLinear,
-            false,
-        )
+    // `into_*32f` keeps the full 16-bit precision, grayscale included.
+    let (encoded_rgb, alpha) = if has_alpha_header || dyn_img.color().has_alpha() {
+        split_rgba(dyn_img.into_rgba32f().as_raw())
     } else {
-        match icc_bytes {
-            Some(ref bytes) if !bytes.is_empty() => {
-                let desc = describe_icc_profile(bytes)
-                    .unwrap_or_else(|| "Perfil ICC incrustado".to_string());
-                let space = classify_icc_description(Some(&desc), false);
-                let label = if hints.has_hdr_gain_map {
-                    format!("{} + HDR Gain Map", desc)
-                } else {
-                    desc
-                };
-                match convert_icc_to_linear_srgb_rgb_f32(bytes, &encoded_rgb) {
-                    Ok(lin) => (lin, Some(label), space, false),
-                    Err(_) => {
-                        let lin = encoded_rgb.par_iter().map(|&v| srgb_to_linear(v)).collect();
-                        (
-                            lin,
-                            Some("sRGB (respaldo por ICC inválido)".into()),
-                            DetectedColorSpace::Srgb,
-                            true,
-                        )
-                    }
-                }
-            }
-            _ => {
-                let (label, space, warn) = resolve_raster_color_identity(format, None, hints);
-                let lin = if space.is_wide_gamut() {
-                    convert_detected_space_to_linear_srgb_rgb_f32(space, &encoded_rgb)
-                        .unwrap_or_else(|_| {
-                            encoded_rgb.par_iter().map(|&v| srgb_to_linear(v)).collect()
-                        })
-                } else {
-                    encoded_rgb.par_iter().map(|&v| srgb_to_linear(v)).collect()
-                };
-                (lin, Some(label), space, warn)
-            }
-        }
+        (dyn_img.into_rgb32f().into_raw(), None)
     };
 
+    let rgb = linearize_encoded_rgb(encoded_rgb, icc_bytes, hints, &mut metadata);
     Ok(LinearImage {
         width,
         height,
-        rgb: linear_rgb,
+        rgb,
         alpha,
-        metadata: DecodedMetadata {
-            format,
-            width,
-            height,
-            exif_orientation: hints.orientation,
-            captured_at: hints.captured_at.clone(),
-            has_alpha: has_alpha_header,
-            icc_profile_name,
-            assumed_srgb_warning,
-            is_raw: false,
-            camera_model: hints.camera_model.clone(),
-            camera_wb_kelvin_hint: None,
-            camera_make: hints.camera_make.clone(),
-            camera_archetype: hints.camera_archetype,
-            detected_color_space: detected_space,
-            has_hdr_gain_map: hints.has_hdr_gain_map,
-        },
+        metadata,
     })
-}
-
-fn rawler_orientation_to_exif(orient: rawler::Orientation) -> u16 {
-    match orient {
-        rawler::Orientation::Normal => 1,
-        rawler::Orientation::HorizontalFlip => 2,
-        rawler::Orientation::Rotate180 => 3,
-        rawler::Orientation::VerticalFlip => 4,
-        rawler::Orientation::Transpose => 5,
-        rawler::Orientation::Rotate90 => 6,
-        rawler::Orientation::Transverse => 7,
-        rawler::Orientation::Rotate270 => 8,
-        rawler::Orientation::Unknown => 1,
-    }
 }

@@ -6,6 +6,7 @@ import {
   type AdjustmentGroup,
   type AiEngineStatus,
   type BatchApplyResult,
+  type BatchRevertResult,
   type CacheStats,
   type DecodedRenderFrame,
   type DetectedLayer,
@@ -28,6 +29,7 @@ import {
   type RemovableCheckResult,
   type RenderFrameHeader,
   type RevisionRecord,
+  type RevisionSummary,
   type SamPointPrompt,
   type ThumbnailQueueStatus,
 } from "../types/maralens";
@@ -45,7 +47,26 @@ export function isTauriEnvironment(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-function decodeBinaryRenderResponse(buffer: ArrayBuffer): DecodedRenderFrame {
+// Commands run concurrently in Rust. Changes to the edit history go through this queue so they reach
+// the catalog in the order the user made them, and reads that depend on them wait for their turn.
+let pendingEdits: Promise<unknown> = Promise.resolve();
+
+function serializeEdit<T>(run: () => Promise<T>): Promise<T> {
+  const result = pendingEdits.then(run);
+  pendingEdits = result.catch(() => {});
+  return result;
+}
+
+async function afterEdits<T>(run: () => Promise<T>): Promise<T> {
+  await pendingEdits;
+  return run();
+}
+
+function hydrateRevision(rev: RevisionRecord): RevisionRecord {
+  return { ...rev, recipe: hydrateRecipe(rev.recipe) };
+}
+
+function decodeBinaryRenderResponse(buffer: ArrayBuffer): Omit<DecodedRenderFrame, "geometry"> {
   const view = new DataView(buffer);
   const headerLen = view.getUint32(0, true);
   const headerSlice = new Uint8Array(buffer, 4, headerLen);
@@ -156,7 +177,11 @@ export const backend = {
   },
 
   listPhotos(filter: PhotoFilter): Promise<PhotoRecord[]> {
-    return invoke("list_photos", { filter });
+    return afterEdits(() => invoke("list_photos", { filter }));
+  },
+
+  getPhoto(photoId: string): Promise<PhotoRecord> {
+    return afterEdits(() => invoke("get_photo", { photoId }));
   },
 
   getTotalPhotoCount(): Promise<number> {
@@ -188,33 +213,37 @@ export const backend = {
   },
 
   async getPhotoRecipe(photoId: string): Promise<Recipe> {
-    const raw = await invoke<Partial<Recipe>>("get_photo_recipe", { photoId });
+    const raw = await afterEdits(() => invoke<Partial<Recipe>>("get_photo_recipe", { photoId }));
     return hydrateRecipe(raw);
   },
 
-  async getPhotoHistory(photoId: string): Promise<RevisionRecord[]> {
-    const list = await invoke<RevisionRecord[]>("get_photo_history", { photoId });
-    return list.map((r) => ({ ...r, recipe: hydrateRecipe(r.recipe) }));
+  getPhotoHistory(photoId: string): Promise<RevisionSummary[]> {
+    return afterEdits(() => invoke("get_photo_history", { photoId }));
   },
 
-  async commitRecipe(photoId: string, recipe: Recipe, label: string): Promise<RevisionRecord> {
-    const rev = await invoke<RevisionRecord>("commit_recipe", { photoId, recipe, label });
-    return { ...rev, recipe: hydrateRecipe(rev.recipe) };
+  commitRecipe(photoId: string, recipe: Recipe, label: string): Promise<RevisionSummary> {
+    return serializeEdit(() => invoke("commit_recipe", { photoId, recipe, label }));
   },
 
   async undoPhoto(photoId: string): Promise<RevisionRecord | null> {
-    const rev = await invoke<RevisionRecord | null>("undo_photo", { photoId });
-    return rev ? { ...rev, recipe: hydrateRecipe(rev.recipe) } : null;
+    const rev = await serializeEdit(() =>
+      invoke<RevisionRecord | null>("undo_photo", { photoId })
+    );
+    return rev && hydrateRevision(rev);
   },
 
   async redoPhoto(photoId: string): Promise<RevisionRecord | null> {
-    const rev = await invoke<RevisionRecord | null>("redo_photo", { photoId });
-    return rev ? { ...rev, recipe: hydrateRecipe(rev.recipe) } : null;
+    const rev = await serializeEdit(() =>
+      invoke<RevisionRecord | null>("redo_photo", { photoId })
+    );
+    return rev && hydrateRevision(rev);
   },
 
   async selectRevision(photoId: string, revisionId: string): Promise<RevisionRecord> {
-    const rev = await invoke<RevisionRecord>("select_revision", { photoId, revisionId });
-    return { ...rev, recipe: hydrateRecipe(rev.recipe) };
+    const rev = await serializeEdit(() =>
+      invoke<RevisionRecord>("select_revision", { photoId, revisionId })
+    );
+    return hydrateRevision(rev);
   },
 
   async renderPhotoBinary(params: {
@@ -237,11 +266,13 @@ export const backend = {
       useMonitorIcc: params.useMonitorIcc,
       overlayMaskId: params.overlayMaskId ?? null,
     });
-    return decodeBinaryRenderResponse(raw);
+    return { ...decodeBinaryRenderResponse(raw), geometry: params.recipe.geometry };
   },
 
   async getThumbnailBlobUrl(photoId: string): Promise<string> {
-    const raw = await invoke<ArrayBuffer>("get_thumbnail_binary", { photoId });
+    const raw = await afterEdits(() =>
+      invoke<ArrayBuffer>("get_thumbnail_binary", { photoId })
+    );
     const blob = new Blob([raw], { type: "image/jpeg" });
     return URL.createObjectURL(blob);
   },
@@ -343,16 +374,13 @@ export const backend = {
     targetPhotoIds: string[],
     label: string
   ): Promise<BatchApplyResult> {
-    return invoke("apply_groups_batch", {
-      sourceRecipe,
-      groups,
-      targetPhotoIds,
-      label,
-    });
+    return serializeEdit(() =>
+      invoke("apply_groups_batch", { sourceRecipe, groups, targetPhotoIds, label })
+    );
   },
 
-  revertBatchOperation(batchOpId: string): Promise<string[]> {
-    return invoke("revert_batch_operation", { batchOpId });
+  revertBatchOperation(batchOpId: string): Promise<BatchRevertResult> {
+    return serializeEdit(() => invoke("revert_batch_operation", { batchOpId }));
   },
 
   previewExport(photoIds: string[], settings: ExportSettings): Promise<ExportPreviewItem[]> {
@@ -360,7 +388,7 @@ export const backend = {
   },
 
   startExport(photoIds: string[], settings: ExportSettings): Promise<ExportBatchSummary> {
-    return invoke("start_export", { photoIds, settings });
+    return afterEdits(() => invoke("start_export", { photoIds, settings }));
   },
 
   cancelExport(): Promise<void> {

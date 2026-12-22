@@ -81,30 +81,59 @@ impl DiagnosticReport {
     }
 
     pub fn to_sanitized_json(&self) -> String {
-        let raw = serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into());
-        scrub_text(&raw)
+        // Every free-text field was scrubbed when it was stored; scrubbing the JSON itself could
+        // swallow quotes and commas and leave an unreadable file.
+        serde_json::to_string_pretty(self).unwrap_or_else(|_| "{}".into())
     }
 }
 
 /// Defense-in-depth scrubber ensuring no Windows/Unix personal paths or GPS coordinates leak (RNF12).
+/// Line breaks and indentation are kept as they are.
 pub fn scrub_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for token in input.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        let lower = token.to_lowercase();
-        let looks_like_win_path =
-            token.len() >= 3 && token.as_bytes()[1] == b':' && (token.contains('\\') || token.contains('/'));
-        let looks_like_user_path = lower.contains("\\users\\")
+    input.split('\n').map(scrub_line).collect::<Vec<_>>().join("\n")
+}
+
+fn scrub_line(line: &str) -> String {
+    let words: Vec<&str> = line.split(' ').collect();
+    let starts_path = |word: &str| {
+        let lower = word.to_lowercase();
+        let has_separator = word.contains('\\') || word.contains('/');
+        (has_separator && word.contains(':'))
+            || word.contains("\\\\")
+            || lower.contains("\\users\\")
             || lower.contains("/home/")
             || lower.contains("onedrive")
-            || lower.contains("gps");
-        if looks_like_win_path || looks_like_user_path {
-            out.push_str("[REDACTED]");
-        } else {
-            out.push_str(token);
-        }
+            || lower.contains("gps")
+    };
+    let Some(first) = words.iter().position(|w| starts_path(w)) else {
+        return line.to_string();
+    };
+    // Folder names can contain spaces ("C:\Users\Ana Ruiz\foto.jpg"): redact up to the last separator.
+    let last = words
+        .iter()
+        .rposition(|w| starts_path(w) || w.contains('\\') || w.contains('/'))
+        .unwrap_or(first);
+    let mut out = words[..first].to_vec();
+    out.push("[REDACTED]");
+    out.extend(&words[last + 1..]);
+    out.join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrubber_hides_paths_with_spaces_and_keeps_the_layout() {
+        assert_eq!(
+            scrub_text("a\n  fallo en C:\\Users\\Ana Ruiz\\mis fotos\\uno.jpg al abrir\n"),
+            "a\n  fallo en [REDACTED] al abrir\n"
+        );
+        assert_eq!(scrub_text("NVIDIA (Dx12)"), "NVIDIA (Dx12)");
+
+        let log = DiagnosticLog::default();
+        let report = DiagnosticReport::build(true, "D:\\privado\\gpu", 3, 10, &log);
+        let json: serde_json::Value = serde_json::from_str(&report.to_sanitized_json()).unwrap();
+        assert_eq!(json["gpu_backend"], "[REDACTED]");
     }
-    out
 }

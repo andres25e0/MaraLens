@@ -1,24 +1,25 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use maralens_engine::{
     compute_auto_tone as engine_auto_tone, decode_to_linear, decode_to_linear_preview,
-    execute_export_batch, eyedropper_wb_from_linear_rgb, is_removable_drive, preview_export_plan,
-    sample_patch_from_rgb, AdjustmentGroup, AiEngineStatus, AiSegmentationEngine, AuthorizedScope,
-    BatchApplyResult, CacheStats, Catalog, DetectedLayer, DiagnosticLog, DiagnosticReport,
-    EngineError, ExportBatchSummary, ExportItemOutcome, ExportSettings, ExportTaskInput,
-    FolderSummary, GeometrySettings, HistogramData, ImportReport, LightSettings, LinearImage,
+    execute_export_batch, eyedropper_wb_from_linear_rgb, geometry_output_dims, is_removable_drive,
+    preview_export_plan, sample_patch_from_rgb, AdjustmentGroup, AiEngineStatus,
+    AiSegmentationEngine, AuthorizedScope, BatchApplyResult, BatchRevertResult, CacheStats,
+    Catalog, DetectedLayer, DetectedMask, DiagnosticLog, DiagnosticReport, EngineError,
+    ExportBatchSummary, ExportItemOutcome, ExportSettings, ExportTaskInput, FolderSummary,
+    GeometrySettings, HistogramData, ImportPlan, ImportReport, LightSettings, LinearImage,
     OutputColorProfile, PhotoFilter, PhotoRecord, PresetDocument, PresetRecord, Recipe,
-    RenderEngine, RenderOptions, RevisionRecord, SamPointPrompt,
+    RenderEngine, RenderOptions, RevisionRecord, RevisionSummary, SamPointPrompt,
 };
 use serde::{Deserialize, Serialize};
-use tauri::{ipc::Response, AppHandle, Emitter, State};
+use tauri::{ipc::Response, AppHandle, Emitter, State, WebviewWindow};
 
 use crate::cache::{
-    compute_vram_cache_key, generate_and_store_thumbnail, spawn_thumbnail_worker,
-    CachedFullResEntry, CachedPreviewEntry, TwoTierSourceCache,
+    compute_vram_cache_key, enqueue_thumbnails, ensure_thumbnail, spawn_thumbnail_worker,
+    CachedSource, TwoTierSourceCache, PREVIEW_LONG_EDGE,
 };
 use crate::monitor::{query_monitor_profile, LoadedMonitorProfile, MonitorProfileInfo};
 
@@ -61,7 +62,10 @@ pub struct RenderFrameHeader {
 pub struct DetectedMaskResponse {
     pub width: u16,
     pub height: u16,
-    pub alpha: Vec<u8>,
+    /// Bitmap in base64, exactly as recipes store it.
+    pub alpha: String,
+    /// Share of the photo clearly inside the mask (0..=100).
+    pub coverage_pct: f32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -91,8 +95,13 @@ pub struct AppState {
     pub thumb_inflight: Arc<Mutex<HashSet<String>>>,
     pub thumb_running: Arc<AtomicBool>,
     pub thumb_cancel: Arc<AtomicBool>,
-    pub thumb_total: Arc<Mutex<usize>>,
-    pub thumb_completed: Arc<Mutex<usize>>,
+    pub thumb_total: Arc<AtomicUsize>,
+    pub thumb_completed: Arc<AtomicUsize>,
+    /// One lock per photo being decoded, so concurrent requests share a single decode.
+    decode_gates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
+    /// Neighbor photos waiting to be pre-warmed; a new request replaces the previous one.
+    preload_pending: Arc<Mutex<VecDeque<String>>>,
+    preload_running: Arc<AtomicBool>,
     pub export_cancel: Arc<AtomicBool>,
 }
 
@@ -129,8 +138,11 @@ impl AppState {
             thumb_inflight: Arc::new(Mutex::new(HashSet::new())),
             thumb_running: Arc::new(AtomicBool::new(false)),
             thumb_cancel: Arc::new(AtomicBool::new(false)),
-            thumb_total: Arc::new(Mutex::new(0)),
-            thumb_completed: Arc::new(Mutex::new(0)),
+            thumb_total: Arc::new(AtomicUsize::new(0)),
+            thumb_completed: Arc::new(AtomicUsize::new(0)),
+            decode_gates: Arc::new(Mutex::new(HashMap::new())),
+            preload_pending: Arc::new(Mutex::new(VecDeque::new())),
+            preload_running: Arc::new(AtomicBool::new(false)),
             export_cancel: Arc::new(AtomicBool::new(false)),
         })
     }
@@ -140,50 +152,102 @@ impl AppState {
         format!("[{}] {}", err.code(), err)
     }
 
-    fn resolve_validated_photo_path(&self, photo_id: &str) -> Result<PathBuf, String> {
-        let photo = {
-            let cat = lock_unpoisoned(&self.catalog);
-            cat.get_photo(photo_id)
-                .map_err(|e| self.record_err("catalog", e))?
-        };
-        let path = PathBuf::from(&photo.path);
-        if !path.exists() {
+    /// Validated path of a photo plus the long edge of the original file.
+    fn resolve_photo_source(&self, photo_id: &str) -> Result<(PathBuf, u32), String> {
+        let photo = lock_unpoisoned(&self.catalog)
+            .get_photo(photo_id)
+            .map_err(|e| self.record_err("catalog", e))?;
+        if photo.is_missing {
             return Err(self.record_err("decode", EngineError::PhotoMissing));
         }
-        self.scope
-            .validate_read_path(&path)
-            .map_err(|e| self.record_err("security", e))
+        let path = self
+            .scope
+            .validate_read_path(Path::new(&photo.path))
+            .map_err(|e| self.record_err("security", e))?;
+        Ok((path, photo.width.max(photo.height)))
+    }
+
+    /// Runs `load` for one photo at a time per `gate`; whoever waited finds the result in `cached`.
+    fn load_once<C, L>(&self, gate: String, cached: C, load: L) -> Result<Arc<Mutex<CachedSource>>, String>
+    where
+        C: Fn() -> Option<Arc<Mutex<CachedSource>>>,
+        L: FnOnce() -> Result<Arc<Mutex<CachedSource>>, String>,
+    {
+        if let Some(hit) = cached() {
+            return Ok(hit);
+        }
+        let lock = lock_unpoisoned(&self.decode_gates)
+            .entry(gate.clone())
+            .or_default()
+            .clone();
+        let _turn = lock_unpoisoned(&lock);
+        if let Some(hit) = cached() {
+            return Ok(hit);
+        }
+        let result = load();
+        lock_unpoisoned(&self.decode_gates).remove(&gate);
+        result
     }
 
     /// Loads or retrieves the lightweight 1600px EXIF-oriented linear preview (~16 MB RAM, 24-photo LRU!).
     pub(crate) fn load_preview_entry(
         &self,
         photo_id: &str,
-    ) -> Result<Arc<Mutex<CachedPreviewEntry>>, String> {
-        if let Some(cached) = lock_unpoisoned(&self.source_cache).get_preview(photo_id) {
-            return Ok(cached);
-        }
-        let validated = self.resolve_validated_photo_path(photo_id)?;
-        let preview =
-            decode_to_linear_preview(&validated, 1600).map_err(|e| self.record_err("decode", e))?;
-        let arc = lock_unpoisoned(&self.source_cache)
-            .insert_preview(photo_id.to_string(), CachedPreviewEntry::from_preview(preview));
-        Ok(arc)
+    ) -> Result<Arc<Mutex<CachedSource>>, String> {
+        self.load_once(
+            format!("preview:{photo_id}"),
+            || lock_unpoisoned(&self.source_cache).get_preview(photo_id),
+            || {
+                let (path, original_long_edge) = self.resolve_photo_source(photo_id)?;
+                let image = decode_to_linear_preview(&path, PREVIEW_LONG_EDGE)
+                    .map_err(|e| self.record_err("decode", e))?;
+                Ok(lock_unpoisoned(&self.source_cache).insert_preview(
+                    photo_id.to_string(),
+                    CachedSource::preview(image, original_long_edge),
+                ))
+            },
+        )
     }
 
     /// Lazy-loads full native resolution ONLY when zooming 100% or heavily cropping beyond 1600px!
     pub(crate) fn load_full_entry(
         &self,
         photo_id: &str,
-    ) -> Result<Arc<Mutex<CachedFullResEntry>>, String> {
-        if let Some(cached) = lock_unpoisoned(&self.source_cache).get_full(photo_id) {
-            return Ok(cached);
+    ) -> Result<Arc<Mutex<CachedSource>>, String> {
+        self.load_once(
+            format!("full:{photo_id}"),
+            || lock_unpoisoned(&self.source_cache).get_full(photo_id),
+            || {
+                let (path, _) = self.resolve_photo_source(photo_id)?;
+                let image = decode_to_linear(&path).map_err(|e| self.record_err("decode", e))?;
+                Ok(lock_unpoisoned(&self.source_cache)
+                    .insert_full(photo_id.to_string(), CachedSource::full_resolution(image)))
+            },
+        )
+    }
+
+    /// Whether the 1600px preview has enough detail for this render.
+    fn preview_suffices(
+        &self,
+        photo_id: &str,
+        preview: &CachedSource,
+        geometry: &GeometrySettings,
+        max_long_edge: Option<u32>,
+        is_reduced_view: bool,
+    ) -> bool {
+        if preview.original_long_edge <= PREVIEW_LONG_EDGE {
+            return true; // The preview already holds every pixel of the file.
         }
-        let validated = self.resolve_validated_photo_path(photo_id)?;
-        let decoded = decode_to_linear(&validated).map_err(|e| self.record_err("decode", e))?;
-        let arc = lock_unpoisoned(&self.source_cache)
-            .insert_full(photo_id.to_string(), CachedFullResEntry::from_decoded(decoded));
-        Ok(arc)
+        let Some(limit) = max_long_edge.filter(|&limit| limit <= PREVIEW_LONG_EDGE) else {
+            return false;
+        };
+        let (base_w, base_h) = preview.dims();
+        let (crop_w, crop_h) = geometry_output_dims(base_w, base_h, geometry);
+        if crop_w.max(crop_h) as f32 >= limit as f32 * 0.85 {
+            return true;
+        }
+        // Deep crop: worth the full-resolution decode, but never make a slider drag wait for it.
+        is_reduced_view && !lock_unpoisoned(&self.source_cache).has_full(photo_id)
     }
 
     pub(crate) fn render_binary_payload(
@@ -202,38 +266,28 @@ impl AppState {
             .map_err(|e| self.record_err("recipe", e))?;
 
         let preview_arc = self.load_preview_entry(&photo_id)?;
-        let (base_w, base_h, camera_archetype, detected_color_space) = {
-            let p = lock_unpoisoned(&preview_arc);
-            let (bw, bh) = p.base_dims();
-            (
-                bw,
-                bh,
-                p.preview_base.metadata.camera_archetype,
-                p.preview_base.metadata.detected_color_space,
+        let from_preview = {
+            let mut preview = lock_unpoisoned(&preview_arc);
+            self.preview_suffices(
+                &photo_id,
+                &preview,
+                &recipe.geometry,
+                max_long_edge,
+                is_reduced_view,
             )
+            .then(|| {
+                let image = preview.prepared(&recipe.geometry, max_long_edge);
+                (preview.source_id, preview.dims(), image)
+            })
         };
-
-        // Decide whether Tier-1 lightweight preview suffices (true for 99% of interactive editing!)
-        let use_tier1 = match max_long_edge {
-            Some(limit) if limit <= 1600 => {
-                let cropped_long = (base_w as f32 * recipe.geometry.crop.w)
-                    .max(base_h as f32 * recipe.geometry.crop.h);
-                cropped_long >= (limit as f32 * 0.85) || base_w.max(base_h) <= 1600
+        let (source_id, base_dims, prepared) = match from_preview {
+            Some(found) => found,
+            None => {
+                let full_arc = self.load_full_entry(&photo_id)?;
+                let mut full = lock_unpoisoned(&full_arc);
+                let image = full.prepared(&recipe.geometry, max_long_edge);
+                (full.source_id, full.dims(), image)
             }
-            _ => false,
-        };
-
-        let (w, h, prep_rgb, prep_alpha, actual_base_dims) = if use_tier1 {
-            let limit = max_long_edge.unwrap_or(1600);
-            let mut p = lock_unpoisoned(&preview_arc);
-            let (w, h, rgb, alpha) = p.get_prepared_preview(&recipe.geometry, limit);
-            (w, h, rgb, alpha, (base_w, base_h))
-        } else {
-            let full_arc = self.load_full_entry(&photo_id)?;
-            let mut f = lock_unpoisoned(&full_arc);
-            let f_dims = (f.oriented_full.width, f.oriented_full.height);
-            let (w, h, rgb, alpha) = f.get_prepared_full(&recipe.geometry, max_long_edge);
-            (w, h, rgb, alpha, f_dims)
         };
 
         let effective_recipe = if show_original {
@@ -260,18 +314,23 @@ impl AppState {
             is_reduced_view,
             tile_size: Some(512),
             overlay_mask_id: if show_original { None } else { overlay_mask_id },
-            base_photo_dims: Some(actual_base_dims),
-            camera_archetype,
-            detected_color_space,
+            base_photo_dims: Some(base_dims),
+            camera_archetype: prepared.metadata.camera_archetype,
+            detected_color_space: prepared.metadata.detected_color_space,
         };
 
-        let cache_key = compute_vram_cache_key(&photo_id, &effective_recipe.geometry, w, h);
+        let cache_key = compute_vram_cache_key(
+            source_id,
+            &effective_recipe.geometry,
+            prepared.width,
+            prepared.height,
+        );
         let frame = self.render_engine.render_prepared_cached(
             cache_key,
-            w,
-            h,
-            &prep_rgb,
-            prep_alpha.as_deref().map(|v| v.as_slice()),
+            prepared.width,
+            prepared.height,
+            &prepared.rgb,
+            prepared.alpha.as_deref(),
             &effective_recipe,
             &options,
         );
@@ -281,8 +340,8 @@ impl AppState {
             request_seq,
             width: frame.width,
             height: frame.height,
-            base_width: actual_base_dims.0,
-            base_height: actual_base_dims.1,
+            base_width: base_dims.0,
+            base_height: base_dims.1,
             histogram: frame.histogram,
             used_gpu: frame.used_gpu,
             elapsed_ms: frame.elapsed_ms,
@@ -300,12 +359,13 @@ impl AppState {
     }
 
     pub(crate) fn thumbnail_queue_snapshot(&self) -> ThumbnailQueueStatus {
+        let pending = lock_unpoisoned(&self.thumb_pending).len();
         ThumbnailQueueStatus {
-            running: self.thumb_running.load(Ordering::Relaxed),
-            cancelled: self.thumb_cancel.load(Ordering::Relaxed),
-            total: *lock_unpoisoned(&self.thumb_total),
-            completed: *lock_unpoisoned(&self.thumb_completed),
-            pending: lock_unpoisoned(&self.thumb_pending).len(),
+            running: self.thumb_running.load(Ordering::SeqCst),
+            cancelled: self.thumb_cancel.load(Ordering::SeqCst),
+            total: self.thumb_total.load(Ordering::SeqCst),
+            completed: self.thumb_completed.load(Ordering::SeqCst),
+            pending,
         }
     }
 }
@@ -314,7 +374,7 @@ impl AppState {
 // TAURI COMMANDS (Heavy I/O & Compute run async off the UI thread!)
 // ============================================================================
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn check_removable_paths(paths: Vec<String>) -> RemovableCheckResult {
     let mut removable_paths = Vec::new();
     for p in paths {
@@ -345,24 +405,21 @@ pub async fn import_paths(
                 let _ = st.scope.allow_read_file(pb);
             }
         }
-        let mut cat = lock_unpoisoned(&st.catalog);
-        cat.import_paths(&path_bufs, include_subfolders)
+        // Reading the files can take minutes: only lock the catalog before and after, never during it.
+        let known_keys = lock_unpoisoned(&st.catalog)
+            .all_original_path_keys()
+            .map_err(|e| st.record_err("import", e))?;
+        let inspected =
+            ImportPlan::discover(&path_bufs, include_subfolders, &known_keys).inspect();
+        lock_unpoisoned(&st.catalog)
+            .commit_import(inspected)
             .map_err(|e| st.record_err("import", e))
     })
     .await
     .map_err(|e| format!("Error de hilo al importar: {}", e))??;
 
     if !report.added_ids.is_empty() {
-        {
-            let mut q = lock_unpoisoned(&state.thumb_pending);
-            for id in &report.added_ids {
-                q.push_back(id.clone());
-            }
-            let mut t = lock_unpoisoned(&state.thumb_total);
-            *t += report.added_ids.len();
-        }
-        state.thumb_cancel.store(false, Ordering::SeqCst);
-        spawn_thumbnail_worker(app, state.inner().clone());
+        enqueue_thumbnails(app, state.inner().clone(), &report.added_ids);
     }
 
     Ok(report)
@@ -386,35 +443,42 @@ pub fn resume_thumbnail_queue(app: AppHandle, state: State<'_, AppState>) -> Thu
     state.thumbnail_queue_snapshot()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_photos(state: State<'_, AppState>, filter: PhotoFilter) -> Result<Vec<PhotoRecord>, String> {
     let cat = lock_unpoisoned(&state.catalog);
     cat.list_photos(&filter)
         .map_err(|e| state.record_err("catalog", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
+pub fn get_photo(state: State<'_, AppState>, photo_id: String) -> Result<PhotoRecord, String> {
+    let cat = lock_unpoisoned(&state.catalog);
+    cat.get_photo(&photo_id)
+        .map_err(|e| state.record_err("catalog", e))
+}
+
+#[tauri::command(async)]
 pub fn get_total_photo_count(state: State<'_, AppState>) -> Result<usize, String> {
     let cat = lock_unpoisoned(&state.catalog);
     cat.total_photo_count()
         .map_err(|e| state.record_err("catalog", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_folders(state: State<'_, AppState>) -> Result<Vec<FolderSummary>, String> {
     let cat = lock_unpoisoned(&state.catalog);
     cat.list_folders()
         .map_err(|e| state.record_err("catalog", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_photo_stars(state: State<'_, AppState>, photo_id: String, stars: u8) -> Result<(), String> {
     let mut cat = lock_unpoisoned(&state.catalog);
     cat.set_stars(&photo_id, stars)
         .map_err(|e| state.record_err("catalog", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_photo_favorite(
     state: State<'_, AppState>,
     photo_id: String,
@@ -425,7 +489,7 @@ pub fn set_photo_favorite(
         .map_err(|e| state.record_err("catalog", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_photos(state: State<'_, AppState>, photo_ids: Vec<String>) -> Result<usize, String> {
     for id in &photo_ids {
         lock_unpoisoned(&state.source_cache).evict(id);
@@ -446,16 +510,17 @@ pub async fn relink_photo(
     tauri::async_runtime::spawn_blocking(move || {
         let pb = PathBuf::from(&new_path);
         let _ = st.scope.allow_read_file(&pb);
+        let relinked = lock_unpoisoned(&st.catalog)
+            .relink_photo(&photo_id, &pb, force_mismatch)
+            .map_err(|e| st.record_err("relink", e))?;
         lock_unpoisoned(&st.source_cache).evict(&photo_id);
-        let mut cat = lock_unpoisoned(&st.catalog);
-        cat.relink_photo(&photo_id, &pb, force_mismatch)
-            .map_err(|e| st.record_err("relink", e))
+        Ok(relinked)
     })
     .await
     .map_err(|e| format!("Error de hilo al vincular: {}", e))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_photo_recipe(state: State<'_, AppState>, photo_id: String) -> Result<Recipe, String> {
     let cat = lock_unpoisoned(&state.catalog);
     cat.get_active_recipe(&photo_id)
@@ -463,29 +528,30 @@ pub fn get_photo_recipe(state: State<'_, AppState>, photo_id: String) -> Result<
         .map_err(|e| state.record_err("recipe", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_photo_history(
     state: State<'_, AppState>,
     photo_id: String,
-) -> Result<Vec<RevisionRecord>, String> {
+) -> Result<Vec<RevisionSummary>, String> {
     let cat = lock_unpoisoned(&state.catalog);
-    cat.get_history(&photo_id)
+    cat.list_history(&photo_id)
         .map_err(|e| state.record_err("history", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn commit_recipe(
     state: State<'_, AppState>,
     photo_id: String,
     recipe: Recipe,
     label: String,
-) -> Result<RevisionRecord, String> {
+) -> Result<RevisionSummary, String> {
     let mut cat = lock_unpoisoned(&state.catalog);
     cat.commit_recipe(&photo_id, &recipe, &label)
+        .map(RevisionSummary::from)
         .map_err(|e| state.record_err("recipe", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn undo_photo(
     state: State<'_, AppState>,
     photo_id: String,
@@ -495,7 +561,7 @@ pub fn undo_photo(
         .map_err(|e| state.record_err("history", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn redo_photo(
     state: State<'_, AppState>,
     photo_id: String,
@@ -505,7 +571,7 @@ pub fn redo_photo(
         .map_err(|e| state.record_err("history", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn select_revision(
     state: State<'_, AppState>,
     photo_id: String,
@@ -519,12 +585,29 @@ pub fn select_revision(
 /// Silently pre-warms lightweight 1600px previews for neighbor filmstrip photos in background!
 #[tauri::command]
 pub fn preload_photo_previews(state: State<'_, AppState>, photo_ids: Vec<String>) {
+    // Only the latest neighbors matter: skimming the filmstrip must not pile up decodes.
+    *lock_unpoisoned(&state.preload_pending) = photo_ids.into_iter().take(3).collect();
+    if state.preload_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
     let st = state.inner().clone();
-    std::thread::spawn(move || {
-        for id in photo_ids.into_iter().take(3) {
-            if !lock_unpoisoned(&st.source_cache).has_preview(&id) {
-                let _ = st.load_preview_entry(&id);
+    std::thread::spawn(move || loop {
+        let next = {
+            let mut pending = lock_unpoisoned(&st.preload_pending);
+            let next = pending.pop_front();
+            if next.is_none() {
+                // Cleared while holding the queue lock, so a new request cannot slip in unnoticed.
+                st.preload_running.store(false, Ordering::SeqCst);
             }
+            next
+        };
+        let Some(id) = next else {
+            break;
+        };
+        if !lock_unpoisoned(&st.source_cache).has_preview(&id) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                st.load_preview_entry(&id).is_ok()
+            }));
         }
     });
 }
@@ -569,49 +652,8 @@ pub async fn get_thumbnail_binary(
 ) -> Result<Response, String> {
     let st = state.inner().clone();
     let bytes = tauri::async_runtime::spawn_blocking(move || {
-        let existing = {
-            let cat = lock_unpoisoned(&st.catalog);
-            let (rev_id, _, _) = cat
-                .get_active_recipe(&photo_id)
-                .map_err(|e| st.record_err("cache", e))?;
-            cat.get_cache_file(&photo_id, &rev_id, "thumb", "srgb")
-                .map_err(|e| st.record_err("cache", e))?
-        };
-
-        let path = match existing {
-            Some(p) if p.exists() => p,
-            _ => {
-                // Guard against concurrent duplicate decodes for the same photo_id
-                let claimed = lock_unpoisoned(&st.thumb_inflight).insert(photo_id.clone());
-                if !claimed {
-                    // Brief wait for in-flight worker to finish writing the JPEG
-                    for _ in 0..40 {
-                        std::thread::sleep(std::time::Duration::from_millis(25));
-                        if !lock_unpoisoned(&st.thumb_inflight).contains(&photo_id) {
-                            break;
-                        }
-                    }
-                    let maybe = {
-                        let cat = lock_unpoisoned(&st.catalog);
-                        let (rev_id, _, _) = cat
-                            .get_active_recipe(&photo_id)
-                            .map_err(|e| st.record_err("cache", e))?;
-                        cat.get_cache_file(&photo_id, &rev_id, "thumb", "srgb")
-                            .map_err(|e| st.record_err("cache", e))?
-                    };
-                    match maybe {
-                        Some(p) if p.exists() => p,
-                        _ => generate_and_store_thumbnail(&st, &photo_id)
-                            .map_err(|e| st.record_err("thumbnail", e))?,
-                    }
-                } else {
-                    let res = generate_and_store_thumbnail(&st, &photo_id);
-                    lock_unpoisoned(&st.thumb_inflight).remove(&photo_id);
-                    res.map_err(|e| st.record_err("thumbnail", e))?
-                }
-            }
-        };
-
+        let path =
+            ensure_thumbnail(&st, &photo_id).map_err(|e| st.record_err("thumbnail", e))?;
         std::fs::read(&path).map_err(|e| st.record_err("cache", EngineError::from_io(e)))
     })
     .await
@@ -632,11 +674,9 @@ pub async fn sample_wb_eyedropper(
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let preview_arc = st.load_preview_entry(&photo_id)?;
-        let (w, h, rgb, _) = {
-            let mut p = lock_unpoisoned(&preview_arc);
-            p.get_prepared_preview(&recipe.geometry, 1080)
-        };
-        let patch = sample_patch_from_rgb(w, h, &rgb, norm_x, norm_y);
+        let view =
+            lock_unpoisoned(&preview_arc).prepared(&recipe.geometry, Some(PREVIEW_LONG_EDGE));
+        let patch = sample_patch_from_rgb(view.width, view.height, &view.rgb, norm_x, norm_y);
         eyedropper_wb_from_linear_rgb(patch[0], patch[1], patch[2])
             .map_err(|e| st.record_err("wb_eyedropper", e))
     })
@@ -650,13 +690,29 @@ pub async fn sample_wb_eyedropper(
 // rotating 90°, straightening at any angle, or cropping rotates every mask cleanly!
 // ============================================================================
 
-fn load_base_photo_for_ai(state: &AppState, photo_id: &str) -> Result<Arc<LinearImage>, String> {
+/// Base photo plus the key AI results are cached under (changes if the photo is relinked).
+fn load_base_photo_for_ai(
+    state: &AppState,
+    photo_id: &str,
+) -> Result<(String, Arc<LinearImage>), String> {
     let preview_arc = state.load_preview_entry(photo_id)?;
     let p = lock_unpoisoned(&preview_arc);
-    Ok(p.preview_base.clone())
+    Ok((format!("{}#{}", photo_id, p.source_id), p.image.clone()))
 }
 
-#[tauri::command]
+impl From<DetectedMask> for DetectedMaskResponse {
+    fn from(det: DetectedMask) -> Self {
+        let inside = det.alpha.iter().filter(|&&a| a > 100).count();
+        Self {
+            width: det.width,
+            height: det.height,
+            coverage_pct: inside as f32 * 100.0 / det.alpha.len().max(1) as f32,
+            alpha: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &det.alpha),
+        }
+    }
+}
+
+#[tauri::command(async)]
 pub fn get_ai_engine_status(state: State<'_, AppState>) -> AiEngineStatus {
     state.ai_engine.status()
 }
@@ -670,8 +726,8 @@ pub async fn detect_all_ai_layers(
 ) -> Result<Vec<DetectedLayer>, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let img = load_base_photo_for_ai(&st, &photo_id)?;
-        Ok(st.ai_engine.detect_all_layers(&photo_id, &img, feather))
+        let (photo_key, img) = load_base_photo_for_ai(&st, &photo_id)?;
+        Ok(st.ai_engine.detect_all_layers(&photo_key, &img, feather))
     })
     .await
     .map_err(|e| format!("Error al detectar capas IA: {}", e))?
@@ -687,15 +743,11 @@ pub async fn detect_mask_person(
 ) -> Result<DetectedMaskResponse, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let img = load_base_photo_for_ai(&st, &photo_id)?;
+        let (photo_key, img) = load_base_photo_for_ai(&st, &photo_id)?;
         let det = st
             .ai_engine
-            .detect_person(&photo_id, &img, sensitivity, feather);
-        Ok(DetectedMaskResponse {
-            width: det.width,
-            height: det.height,
-            alpha: det.alpha,
-        })
+            .detect_person(&photo_key, &img, sensitivity, feather);
+        Ok(det.into())
     })
     .await
     .map_err(|e| format!("Error al detectar persona: {}", e))?
@@ -710,15 +762,11 @@ pub async fn detect_mask_subject(
 ) -> Result<DetectedMaskResponse, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let img = load_base_photo_for_ai(&st, &photo_id)?;
+        let (photo_key, img) = load_base_photo_for_ai(&st, &photo_id)?;
         let det = st
             .ai_engine
-            .detect_subject(&photo_id, &img, sensitivity, feather);
-        Ok(DetectedMaskResponse {
-            width: det.width,
-            height: det.height,
-            alpha: det.alpha,
-        })
+            .detect_subject(&photo_key, &img, sensitivity, feather);
+        Ok(det.into())
     })
     .await
     .map_err(|e| format!("Error al detectar sujeto: {}", e))?
@@ -733,13 +781,9 @@ pub async fn detect_mask_sky(
 ) -> Result<DetectedMaskResponse, String> {
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let img = load_base_photo_for_ai(&st, &photo_id)?;
-        let det = st.ai_engine.detect_sky(&photo_id, &img, sensitivity, feather);
-        Ok(DetectedMaskResponse {
-            width: det.width,
-            height: det.height,
-            alpha: det.alpha,
-        })
+        let (photo_key, img) = load_base_photo_for_ai(&st, &photo_id)?;
+        let det = st.ai_engine.detect_sky(&photo_key, &img, sensitivity, feather);
+        Ok(det.into())
     })
     .await
     .map_err(|e| format!("Error al detectar cielo: {}", e))?
@@ -761,9 +805,9 @@ pub async fn detect_mask_object(
     let st = state.inner().clone();
     let pts = extra_points.unwrap_or_default();
     tauri::async_runtime::spawn_blocking(move || {
-        let img = load_base_photo_for_ai(&st, &photo_id)?;
+        let (photo_key, img) = load_base_photo_for_ai(&st, &photo_id)?;
         let det = st.ai_engine.detect_object(
-            &photo_id,
+            &photo_key,
             &img,
             seed_x,
             seed_y,
@@ -773,11 +817,7 @@ pub async fn detect_mask_object(
             sensitivity,
             feather,
         );
-        Ok(DetectedMaskResponse {
-            width: det.width,
-            height: det.height,
-            alpha: det.alpha,
-        })
+        Ok(det.into())
     })
     .await
     .map_err(|e| format!("Error al detectar objeto: {}", e))?
@@ -792,14 +832,8 @@ pub async fn compute_auto_tone(
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let preview_arc = st.load_preview_entry(&photo_id)?;
-        let (w, h, rgb, meta) = {
-            let mut p = lock_unpoisoned(&preview_arc);
-            let meta = p.preview_base.metadata.clone();
-            let (w, h, rgb, _) = p.get_prepared_preview(&geometry, 640);
-            (w, h, rgb, meta)
-        };
-        let img = LinearImage::from_rgb_f32(w, h, (*rgb).clone(), meta);
-        Ok(engine_auto_tone(&img))
+        let view = lock_unpoisoned(&preview_arc).prepared(&geometry, Some(640));
+        Ok(engine_auto_tone(&view))
     })
     .await
     .map_err(|e| format!("Error en ajuste automático: {}", e))?
@@ -807,42 +841,42 @@ pub async fn compute_auto_tone(
 
 // ---- Presets (RF32) ----
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn list_presets(state: State<'_, AppState>) -> Result<Vec<PresetRecord>, String> {
     let cat = lock_unpoisoned(&state.catalog);
     cat.list_presets()
         .map_err(|e| state.record_err("presets", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn save_preset(state: State<'_, AppState>, doc: PresetDocument) -> Result<PresetRecord, String> {
     let mut cat = lock_unpoisoned(&state.catalog);
     cat.save_preset(&doc)
         .map_err(|e| state.record_err("presets", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn delete_preset(state: State<'_, AppState>, preset_id: String) -> Result<(), String> {
     let mut cat = lock_unpoisoned(&state.catalog);
     cat.delete_preset(&preset_id)
         .map_err(|e| state.record_err("presets", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_preset_json(state: State<'_, AppState>, preset_id: String) -> Result<String, String> {
     let cat = lock_unpoisoned(&state.catalog);
     cat.export_preset_json(&preset_id)
         .map_err(|e| state.record_err("presets", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn import_preset_json(state: State<'_, AppState>, json: String) -> Result<PresetRecord, String> {
     let mut cat = lock_unpoisoned(&state.catalog);
     cat.import_preset_json(&json)
         .map_err(|e| state.record_err("presets", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn read_preset_file_and_import(
     state: State<'_, AppState>,
     path: String,
@@ -855,7 +889,7 @@ pub fn read_preset_file_and_import(
         .map_err(|e| state.record_err("presets", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn write_preset_to_file(
     state: State<'_, AppState>,
     preset_id: String,
@@ -874,7 +908,7 @@ pub fn write_preset_to_file(
 
 // ---- Batch Apply & Atomic Revert (RF33, RF34) ----
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn apply_groups_batch(
     state: State<'_, AppState>,
     source_recipe: Recipe,
@@ -887,11 +921,11 @@ pub fn apply_groups_batch(
         .map_err(|e| state.record_err("batch", e))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn revert_batch_operation(
     state: State<'_, AppState>,
     batch_op_id: String,
-) -> Result<Vec<String>, String> {
+) -> Result<BatchRevertResult, String> {
     let mut cat = lock_unpoisoned(&state.catalog);
     cat.revert_batch_operation(&batch_op_id)
         .map_err(|e| state.record_err("batch", e))
@@ -926,7 +960,7 @@ fn build_export_tasks(state: &AppState, photo_ids: &[String]) -> Result<Vec<Expo
     Ok(tasks)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn preview_export(
     state: State<'_, AppState>,
     photo_ids: Vec<String>,
@@ -1014,7 +1048,7 @@ pub fn cancel_export(state: State<'_, AppState>) {
 
 // ---- Cache, Engine, Monitor ICC, Diagnostics (RNF02, RNF06, RNF12, RF15) ----
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
     let cat = lock_unpoisoned(&state.catalog);
     cat.cache_stats()
@@ -1026,6 +1060,9 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<CacheStats, Strin
     let st = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         lock_unpoisoned(&st.source_cache).clear();
+        lock_unpoisoned(&st.thumb_pending).clear();
+        st.thumb_total.store(0, Ordering::SeqCst);
+        st.thumb_completed.store(0, Ordering::SeqCst);
         let mut cat = lock_unpoisoned(&st.catalog);
         cat.purge_cache()
             .map_err(|e| st.record_err("cache", e))
@@ -1034,8 +1071,12 @@ pub async fn purge_cache(state: State<'_, AppState>) -> Result<CacheStats, Strin
     .map_err(|e| format!("Error de hilo al purgar caché: {}", e))?
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_engine_status(state: State<'_, AppState>) -> EngineStatusInfo {
+    engine_status(&state)
+}
+
+fn engine_status(state: &AppState) -> EngineStatusInfo {
     let mon = lock_unpoisoned(&state.monitor_profile).info.clone();
     EngineStatusInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -1048,25 +1089,33 @@ pub fn get_engine_status(state: State<'_, AppState>) -> EngineStatusInfo {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_gpu_enabled(state: State<'_, AppState>, enabled: bool) -> EngineStatusInfo {
     state.render_engine.set_gpu_enabled(enabled);
-    get_engine_status(state)
+    engine_status(&state)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn refresh_monitor_profile(
+    window: WebviewWindow,
     state: State<'_, AppState>,
     monitor_name: Option<String>,
 ) -> MonitorProfileInfo {
-    let loaded = query_monitor_profile(monitor_name.as_deref());
+    // Without an explicit monitor, use the one the window is on (not always the primary display).
+    let device = monitor_name
+        .or_else(|| window.current_monitor().ok().flatten().and_then(|m| m.name().cloned()));
+    let loaded = query_monitor_profile(device.as_deref());
     let info = loaded.info.clone();
     *lock_unpoisoned(&state.monitor_profile) = loaded;
     info
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn get_sanitized_diagnostics(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(sanitized_diagnostics(&state))
+}
+
+fn sanitized_diagnostics(state: &AppState) -> String {
     let (photo_count, cache_bytes) = {
         let cat = lock_unpoisoned(&state.catalog);
         let cnt = cat.total_photo_count().unwrap_or(0);
@@ -1080,13 +1129,12 @@ pub fn get_sanitized_diagnostics(state: State<'_, AppState>) -> Result<String, S
         cache_bytes,
         &state.diagnostics,
     );
-    Ok(report.to_sanitized_json())
+    report.to_sanitized_json()
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn export_diagnostics_file(state: State<'_, AppState>, dest_path: String) -> Result<(), String> {
-    let json = get_sanitized_diagnostics(state.clone())?;
-    std::fs::write(Path::new(&dest_path), json)
+    std::fs::write(Path::new(&dest_path), sanitized_diagnostics(&state))
         .map_err(|e| state.record_err("diagnostics", EngineError::from_io(e)))?;
     Ok(())
 }
@@ -1134,7 +1182,7 @@ mod tests {
         assert_eq!(report.added_count, 1);
         let photo_id = report.added_ids[0].clone();
 
-        let thumb_path = generate_and_store_thumbnail(&state, &photo_id).unwrap();
+        let thumb_path = ensure_thumbnail(&state, &photo_id).unwrap();
         assert!(thumb_path.exists());
 
         let mut recipe = Recipe::default();
@@ -1167,5 +1215,81 @@ mod tests {
             header.histogram.red.iter().sum::<u32>(),
             header.width * header.height
         );
+    }
+
+    fn state_with_photo(tmp: &TempDir, w: u32, h: u32) -> (AppState, String, PathBuf) {
+        let photo_dir = tmp.path().join("photos");
+        fs::create_dir_all(&photo_dir).unwrap();
+        let sample = photo_dir.join("frame.png");
+        make_png(&sample, w, h);
+        let state = AppState::initialize(tmp.path().join("data"), None).unwrap();
+        state.scope.allow_read_dir(&photo_dir).unwrap();
+        let report = lock_unpoisoned(&state.catalog)
+            .import_paths(&[sample.clone()], false)
+            .unwrap();
+        (state, report.added_ids[0].clone(), sample)
+    }
+
+    fn render_header(state: &AppState, id: &str, recipe: &Recipe, edge: Option<u32>, reduced: bool) -> RenderFrameHeader {
+        let payload = state
+            .render_binary_payload(id.into(), recipe.clone(), 1, edge, reduced, false, false, None)
+            .unwrap();
+        let len = u32::from_le_bytes(payload[0..4].try_into().unwrap()) as usize;
+        serde_json::from_slice(&payload[4..4 + len]).unwrap()
+    }
+
+    /// A deep crop must be developed from the original file, not from a blurry 1600px preview; while
+    /// dragging, the preview is used so the slider never waits for the full decode.
+    #[test]
+    fn deep_crops_use_full_resolution_except_while_dragging() {
+        let tmp = TempDir::new().unwrap();
+        let (state, id, _) = state_with_photo(&tmp, 3200, 2000);
+        let mut recipe = Recipe::default();
+
+        let fit = render_header(&state, &id, &recipe, Some(1600), false);
+        assert_eq!((fit.width, fit.height), (1600, 1000));
+        assert!(!lock_unpoisoned(&state.source_cache).has_full(&id));
+
+        recipe.geometry.crop.w = 0.25;
+        recipe.geometry.crop.h = 0.25;
+        let dragging = render_header(&state, &id, &recipe, Some(960), true);
+        assert_eq!((dragging.width, dragging.height), (400, 250));
+        assert!(!lock_unpoisoned(&state.source_cache).has_full(&id));
+
+        let settled = render_header(&state, &id, &recipe, Some(1600), false);
+        assert_eq!((settled.width, settled.height), (800, 500));
+        assert_eq!((settled.base_width, settled.base_height), (3200, 2000));
+    }
+
+    /// Photos that fit in the preview are never decoded a second time, not even at 100%.
+    #[test]
+    fn small_photos_never_need_the_full_resolution_tier() {
+        let tmp = TempDir::new().unwrap();
+        let (state, id, _) = state_with_photo(&tmp, 1200, 900);
+        let full = render_header(&state, &id, &Recipe::default(), None, false);
+        assert_eq!((full.width, full.height), (1200, 900));
+        assert!(!lock_unpoisoned(&state.source_cache).has_full(&id));
+    }
+
+    /// Thumbnails follow the active revision, and simultaneous requests share one result.
+    #[test]
+    fn thumbnails_follow_edits_and_are_generated_once() {
+        let tmp = TempDir::new().unwrap();
+        let (state, id, _) = state_with_photo(&tmp, 640, 480);
+        let paths: Vec<PathBuf> = std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..6)
+                .map(|_| s.spawn(|| ensure_thumbnail(&state, &id).unwrap()))
+                .collect();
+            jobs.into_iter().map(|j| j.join().unwrap()).collect()
+        });
+        assert!(paths.iter().all(|p| p == &paths[0]));
+
+        let mut recipe = Recipe::default();
+        recipe.light.exposure = -2.0;
+        lock_unpoisoned(&state.catalog).commit_recipe(&id, &recipe, "Exposición").unwrap();
+        let edited = ensure_thumbnail(&state, &id).unwrap();
+        assert_ne!(edited, paths[0]);
+        assert!(edited.exists());
+        assert!(!paths[0].exists(), "the superseded thumbnail must not pile up on disk");
     }
 }

@@ -2,6 +2,8 @@
 
 [![Licencia: GPL-3.0](https://img.shields.io/badge/Licencia-GPL--3.0--only-blue.svg)](LICENSE)
 [![Plataforma: Windows 11 x64](https://img.shields.io/badge/Plataforma-Windows%2011%20x64-0078D6.svg)](#compilación-y-pruebas-desde-el-código-fuente)
+[![Lenguaje principal](https://img.shields.io/github/languages/top/andres25e0/MaraLens?logo=rust&color=dea584)](https://github.com/andres25e0/MaraLens)
+[![Lenguajes](https://img.shields.io/github/languages/count/andres25e0/MaraLens?label=lenguajes)](https://github.com/andres25e0/MaraLens)
 [![Stack: Rust + Tauri 2 + React](https://img.shields.io/badge/Stack-Rust%20%7C%20Tauri%202%20%7C%20React-orange.svg)](PROJECT_MAP.md)
 [![100 % Local y Offline](https://img.shields.io/badge/Privacidad-100%25%20Local%20y%20Offline-2ea44f.svg)](docs/REQUISITOS.md)
 
@@ -26,7 +28,7 @@ Todo el flujo funciona **100 % en local**: sin cuenta, sin conexión a internet,
 
 ---
 
-## Características Principales (v1.0)
+## Características Principales (v1.1)
 
 - **Biblioteca local SQLite no destructiva (`RF01–RF07`, `RF29`):** guarda únicamente referencias en disco sin modificar jamás los originales; valida firmas reales de archivo, deduplica por ruta normalizada, genera miniaturas orientadas en cola cancelable/reanudable, soporta estrellas (`0–5`), favoritas, filtros combinables y revinculación con verificación `SHA-256`.
 - **Visor estilo Lightroom Classic (`RF08–RF11`):** escala real `100 %` (`1 px = 1 px` físico ajustado a DPI), zoom con rueda anclado al cursor, desplazamiento con `Espacio + arrastrar`, comparación temporal manteniendo `\` (o vista dividida) sin ensuciar el historial, paneles colapsables desde `1280 × 720` y navegación completa por teclado.
@@ -46,7 +48,8 @@ Todo el flujo funciona **100 % en local**: sin cuenta, sin conexión a internet,
 MaraLens/
 ├── crates/maralens-engine/   # Motor puro en Rust sin UI (RAW, color, GPU WGSL, IA ONNX, SQLite, exportación)
 ├── src-tauri/                # Backend Tauri 2 Windows (IPC binario, caché LRU 2 niveles, ICC monitor, modelos ONNX)
-├── src/                      # Interfaz React 18 + TypeScript + Vite (estilo Lightroom Classic)
+├── src/                      # Interfaz React 19 + TypeScript + Vite (estilo Lightroom Classic)
+├── scripts/                  # Utilidades de compilación (build-exe.mjs)
 ├── docs/                     # Documentación legible en Markdown (REQUISITOS.md, GUIA_DE_USO.md)
 ├── Lista_de_requerimientos.pdf
 ├── PROJECT_MAP.md            # Diagramas de arquitectura y mapa detallado archivo por archivo
@@ -84,13 +87,21 @@ cargo test --release --workspace -- --nocapture --test-threads=1
 # 4. Ejecutar en modo desarrollo de escritorio
 npm run tauri dev
 
-# 5. Compilar ejecutable de producción (.exe) e instalador NSIS sin conexión (RNF13–RNF14)
+# 5. Compilar y dejar MaraLens.exe en la carpeta principal, listo para abrir con doble clic
+npm run exe
+
+# 6. Compilar también el instalador NSIS sin conexión (RNF13–RNF14)
 npm run tauri build
 ```
 
 Artefactos generados:
-- Ejecutable de producción: `target/release/maralens.exe`
-- Instalador NSIS offline: `target/release/bundle/nsis/MaraLens_1.0.0_x64-setup.exe`
+- **Ejecutable para abrir directamente: `MaraLens.exe`**, en la carpeta principal del proyecto (junto a su `DirectML.dll`; no los separes ni los saques de la carpeta, porque la IA local usa los modelos de `src-tauri/resources/models/`).
+- Ejecutable de producción original: `target/release/maralens.exe`
+- Instalador NSIS offline: `target/release/bundle/nsis/MaraLens_1.1.0_x64-setup.exe`
+
+Los ejecutables no se guardan en Git: cada persona los genera con los comandos anteriores.
+
+Para hacer pruebas sin tocar tu catálogo real, define la variable de entorno `MARALENS_DATA_DIR` con otra carpeta antes de abrir la aplicación. La prueba de IA con fotografías reales es opcional y usa la carpeta indicada en `MARALENS_AI_BENCH_DIR`.
 
 Verificación de integridad `SHA-256` ([`SHA256SUMS.txt`](SHA256SUMS.txt)):
 

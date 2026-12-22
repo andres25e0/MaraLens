@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -13,7 +13,9 @@ use walkdir::WalkDir;
 use crate::camera_profiles::{
     classify_icc_description, CameraColorProfile, CameraMakeArchetype, DetectedColorSpace,
 };
-use crate::decode::{compute_file_fingerprint, inspect_photo, SUPPORTED_IMPORT_EXTENSIONS};
+use crate::decode::{
+    compute_file_fingerprint, inspect_photo, DecodedMetadata, SUPPORTED_IMPORT_EXTENSIONS,
+};
 use crate::error::{EngineError, EngineResult};
 use crate::recipe::{AdjustmentGroup, PartialRecipeGroups, PresetDocument, Recipe, ENGINE_VERSION};
 use crate::security::{canonical_path_key, display_path_string, is_removable_drive};
@@ -66,6 +68,33 @@ pub struct RevisionRecord {
     pub engine_version: u32,
     pub created_at: String,
     pub is_active: bool,
+}
+
+/// History entry without its recipe. Recipes can embed large AI mask bitmaps, so listing a long
+/// history with them would ship megabytes the History panel never uses.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RevisionSummary {
+    pub id: String,
+    pub photo_id: String,
+    pub number: i64,
+    pub label: String,
+    pub engine_version: u32,
+    pub created_at: String,
+    pub is_active: bool,
+}
+
+impl From<RevisionRecord> for RevisionSummary {
+    fn from(r: RevisionRecord) -> Self {
+        Self {
+            id: r.id,
+            photo_id: r.photo_id,
+            number: r.number,
+            label: r.label,
+            engine_version: r.engine_version,
+            created_at: r.created_at,
+            is_active: r.is_active,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -124,6 +153,14 @@ pub struct BatchApplyResult {
     pub groups: Vec<AdjustmentGroup>,
 }
 
+/// Outcome of reverting a batch. Photos edited again after the batch keep those edits and are
+/// reported in `skipped_photo_ids`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BatchRevertResult {
+    pub reverted_photo_ids: Vec<String>,
+    pub skipped_photo_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CacheStats {
     pub cache_dir: String,
@@ -141,6 +178,206 @@ pub struct ExportJobRecord {
     pub status: String,
     pub error: Option<String>,
     pub created_at: String,
+}
+
+/// Files discovered for an import, before reading any of them. Needs no catalog access, so the slow
+/// disk work can run while other commands keep using the database.
+pub struct ImportPlan {
+    candidates: Vec<ImportCandidate>,
+    duplicate_count: usize,
+    skipped_count: usize,
+    errors: Vec<ImportFailureItem>,
+    removable_media_detected: bool,
+}
+
+struct ImportCandidate {
+    path: PathBuf,
+    file_name: String,
+    path_key: String,
+}
+
+/// Import whose files were already validated and fingerprinted; ready for `Catalog::commit_import`.
+pub struct InspectedImport {
+    plan: ImportPlan,
+    accepted: Vec<(ImportCandidate, DecodedMetadata, String)>,
+}
+
+impl ImportPlan {
+    /// Walks the inputs, filters unsupported extensions and drops files already in `known_keys`
+    /// (normalized paths from `Catalog::all_original_path_keys`) (RF01, RF03).
+    pub fn discover(
+        inputs: &[PathBuf],
+        include_subfolders: bool,
+        known_keys: &HashSet<String>,
+    ) -> Self {
+        let (files, removable_media_detected) =
+            Catalog::collect_import_paths(inputs, include_subfolders);
+        let mut plan = Self {
+            candidates: Vec::new(),
+            duplicate_count: 0,
+            skipped_count: 0,
+            errors: Vec::new(),
+            removable_media_detected,
+        };
+        let mut seen_keys = HashSet::new();
+
+        for path in files {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if !SUPPORTED_IMPORT_EXTENSIONS.contains(&ext.as_str()) {
+                plan.skipped_count += 1;
+                continue;
+            }
+
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "desconocido".into());
+            match canonical_path_key(&path) {
+                Ok(path_key) => {
+                    if known_keys.contains(&path_key) || !seen_keys.insert(path_key.clone()) {
+                        plan.duplicate_count += 1;
+                    } else {
+                        plan.candidates.push(ImportCandidate { path, file_name, path_key });
+                    }
+                }
+                Err(err) => plan.errors.push(ImportFailureItem {
+                    file_name,
+                    path: display_path_string(&path),
+                    code: err.code().to_string(),
+                    reason: err.to_string(),
+                    suggested_action: "Verificar permisos de lectura o elegir otra ubicación".into(),
+                }),
+            }
+        }
+        plan
+    }
+
+    /// Validates headers and fingerprints every candidate across CPU cores (RF02).
+    pub fn inspect(mut self) -> InspectedImport {
+        let inspected: Vec<_> = std::mem::take(&mut self.candidates)
+            .into_par_iter()
+            .map(|candidate| {
+                let result = inspect_photo(&candidate.path);
+                (candidate, result)
+            })
+            .collect();
+
+        let mut accepted = Vec::with_capacity(inspected.len());
+        for (candidate, result) in inspected {
+            match result {
+                Ok((meta, fingerprint)) => accepted.push((candidate, meta, fingerprint)),
+                Err(err) => {
+                    let action = match err {
+                        EngineError::InvalidFormat { .. } => {
+                            "Comprobar que la extensión coincida con el contenido real del archivo"
+                        }
+                        EngineError::UnsupportedRaw { .. } => {
+                            "Convertir el RAW a DNG estándar o verificar compatibilidad de cámara"
+                        }
+                        EngineError::CorruptedFile { .. } => {
+                            "Volver a intentar la lectura desde la copia de respaldo"
+                        }
+                        _ => "Volver a intentar la lectura o elegir otra ubicación",
+                    };
+                    self.errors.push(ImportFailureItem {
+                        file_name: candidate.file_name,
+                        path: display_path_string(&candidate.path),
+                        code: err.code().to_string(),
+                        reason: err.to_string(),
+                        suggested_action: action.into(),
+                    });
+                }
+            }
+        }
+        InspectedImport { plan: self, accepted }
+    }
+}
+
+/// Columns read by `map_photo_row`, in order. The thumbnail joined is the one of the ACTIVE revision.
+const PHOTO_SELECT: &str = r#"
+    SELECT f.id, f.ruta, f.carpeta, f.nombre_archivo, f.huella, f.formato, f.es_raw,
+           f.ancho, f.alto, f.orientacion, f.tiene_alfa, f.perfil_icc,
+           f.aviso_srgb_asumido, f.modelo_camara, f.fecha_captura, f.fecha_importacion,
+           f.estrellas, f.favorita, f.editada, f.revision_activa_id,
+           COALESCE(r.numero, 0),
+           (SELECT c.archivo_cache FROM cache c
+             WHERE c.foto_id = f.id AND c.revision_id = f.revision_activa_id
+               AND c.escala = 'thumb' AND c.version_motor = ?1
+             LIMIT 1)
+    FROM foto f
+    LEFT JOIN revision r ON r.id = f.revision_activa_id
+"#;
+
+/// Maps a `PHOTO_SELECT` row. `is_missing` is left false: it needs a disk access the caller decides on.
+fn map_photo_row(row: &rusqlite::Row<'_>, cache_dir: &Path) -> rusqlite::Result<PhotoRecord> {
+    let is_raw = row.get::<_, i64>(6)? != 0;
+    let icc_profile_name: Option<String> = row.get(11)?;
+    let camera_model: Option<String> = row.get(13)?;
+    let camera_archetype = CameraMakeArchetype::detect(None, camera_model.as_deref());
+    let detected_color_space = classify_icc_description(icc_profile_name.as_deref(), is_raw);
+    let recommended_profile = camera_archetype.recommended_profile(detected_color_space);
+    let thumbnail: Option<String> = row.get(21)?;
+    Ok(PhotoRecord {
+        id: row.get(0)?,
+        path: row.get(1)?,
+        folder: row.get(2)?,
+        file_name: row.get(3)?,
+        fingerprint: row.get(4)?,
+        format: row.get(5)?,
+        is_raw,
+        width: row.get(7)?,
+        height: row.get(8)?,
+        orientation: row.get(9)?,
+        has_alpha: row.get::<_, i64>(10)? != 0,
+        icc_profile_name,
+        assumed_srgb_warning: row.get::<_, i64>(12)? != 0,
+        camera_model,
+        captured_at: row.get(14)?,
+        imported_at: row.get(15)?,
+        stars: row.get::<_, u8>(16)?,
+        is_favorite: row.get::<_, i64>(17)? != 0,
+        is_edited: row.get::<_, i64>(18)? != 0,
+        is_missing: false,
+        active_revision_id: row.get(19)?,
+        active_revision_number: row.get(20)?,
+        thumbnail_path: thumbnail.map(|rel| display_path_string(&cache_dir.join(rel))),
+        camera_archetype,
+        detected_color_space,
+        recommended_profile,
+    })
+}
+
+/// (photo id, revision active before the batch, number of the revision the batch added, its id).
+type BatchPreviousState = (String, String, i64, String);
+
+fn parse_batch_states(json: &str) -> EngineResult<Vec<BatchPreviousState>> {
+    if let Ok(states) = serde_json::from_str(json) {
+        return Ok(states);
+    }
+    // Batches stored by MaraLens 1.0.0 lack the id of the revision they added.
+    let legacy: Vec<(String, String, i64)> =
+        serde_json::from_str(json).map_err(|e| EngineError::Database(e.to_string()))?;
+    Ok(legacy
+        .into_iter()
+        .map(|(photo, previous, number)| (photo, previous, number, String::new()))
+        .collect())
+}
+
+/// Deletes every cached file of a photo along with its index rows.
+fn discard_photo_cache(conn: &Connection, cache_dir: &Path, photo_id: &str) -> EngineResult<()> {
+    let mut stmt = conn.prepare_cached("SELECT archivo_cache FROM cache WHERE foto_id = ?1")?;
+    let files: Vec<String> = stmt
+        .query_map(params![photo_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    for rel in files {
+        let _ = std::fs::remove_file(cache_dir.join(rel));
+    }
+    conn.execute("DELETE FROM cache WHERE foto_id = ?1", params![photo_id])?;
+    Ok(())
 }
 
 /// SQLite-backed non-destructive catalog & external cache manager (Table 13, RNF01, RNF02).
@@ -401,112 +638,18 @@ impl Catalog {
         inputs: &[PathBuf],
         include_subfolders: bool,
     ) -> EngineResult<ImportReport> {
-        let (candidate_files, removable) = Self::collect_import_paths(inputs, include_subfolders);
-        // Filter extensions and check duplicates against existing catalog first
-        let mut duplicate_count = 0usize;
-        let mut skipped_count = 0usize;
-        let mut errors = Vec::new();
-        let mut to_inspect: Vec<(PathBuf, String, String)> = Vec::new();
-        let mut seen_keys = std::collections::HashSet::new();
+        let known_keys = self.all_original_path_keys()?;
+        self.commit_import(ImportPlan::discover(inputs, include_subfolders, &known_keys).inspect())
+    }
 
-        for path in candidate_files {
-            let ext = path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-
-            if !SUPPORTED_IMPORT_EXTENSIONS.contains(&ext.as_str()) {
-                skipped_count += 1;
-                continue;
-            }
-
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| "desconocido".into());
-
-            let path_key = match canonical_path_key(&path) {
-                Ok(k) => k,
-                Err(err) => {
-                    errors.push(ImportFailureItem {
-                        file_name,
-                        path: display_path_string(&path),
-                        code: err.code().to_string(),
-                        reason: err.to_string(),
-                        suggested_action: "Verificar permisos de lectura o elegir otra ubicación"
-                            .into(),
-                    });
-                    continue;
-                }
-            };
-
-            if !seen_keys.insert(path_key.clone()) {
-                duplicate_count += 1;
-                continue;
-            }
-
-            // RF03: detect already cataloged normalized path
-            let exists: Option<String> = self
-                .conn
-                .query_row(
-                    "SELECT id FROM foto WHERE ruta_clave = ?1",
-                    params![path_key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if exists.is_some() {
-                duplicate_count += 1;
-                continue;
-            }
-
-            to_inspect.push((path, file_name, path_key));
-        }
-
-        // Parallel header validation + fingerprinting across CPU cores (massive speedup for folders!)
-        let inspected: Vec<(
-            PathBuf,
-            String,
-            String,
-            EngineResult<(crate::decode::DecodedMetadata, String)>,
-        )> = to_inspect
-            .into_par_iter()
-            .map(|(path, file_name, path_key)| {
-                let res = inspect_photo(&path);
-                (path, file_name, path_key, res)
-            })
-            .collect();
-
-        // Single atomic SQLite transaction for all valid imported photos (eliminates per-file fsync stall!)
+    /// Stores inspected photos in a single atomic transaction (eliminates per-file fsync stall!).
+    pub fn commit_import(&mut self, import: InspectedImport) -> EngineResult<ImportReport> {
+        let InspectedImport { plan, accepted } = import;
+        let mut duplicate_count = plan.duplicate_count;
         let mut added_ids = Vec::new();
         let tx = self.conn.transaction()?;
-        for (path, file_name, path_key, res) in inspected {
-            let (meta, fingerprint) = match res {
-                Ok(v) => v,
-                Err(err) => {
-                    let action = match err {
-                        EngineError::InvalidFormat { .. } => {
-                            "Comprobar que la extensión coincida con el contenido real del archivo"
-                        }
-                        EngineError::UnsupportedRaw { .. } => {
-                            "Convertir el RAW a DNG estándar o verificar compatibilidad de cámara"
-                        }
-                        EngineError::CorruptedFile { .. } => {
-                            "Volver a intentar la lectura desde la copia de respaldo"
-                        }
-                        _ => "Volver a intentar la lectura o elegir otra ubicación",
-                    };
-                    errors.push(ImportFailureItem {
-                        file_name,
-                        path: display_path_string(&path),
-                        code: err.code().to_string(),
-                        reason: err.to_string(),
-                        suggested_action: action.into(),
-                    });
-                    continue;
-                }
-            };
-
+        for (candidate, meta, fingerprint) in accepted {
+            let ImportCandidate { path, file_name, path_key } = candidate;
             let canon_display =
                 display_path_string(&std::fs::canonicalize(&path).unwrap_or(path.clone()));
             let folder_display = Path::new(&canon_display)
@@ -523,7 +666,7 @@ impl Catalog {
             }
             let recipe_json = serde_json::to_string(&initial_recipe).unwrap();
 
-            tx.execute(
+            let inserted = tx.execute(
                 r#"
                 INSERT INTO foto (
                     id, ruta, ruta_clave, carpeta, nombre_archivo, huella, formato, es_raw,
@@ -536,6 +679,7 @@ impl Catalog {
                     ?15, ?16, ?17, 0, 0,
                     0, ?18
                 )
+                ON CONFLICT(ruta_clave) DO NOTHING
                 "#,
                 params![
                     photo_id,
@@ -558,6 +702,11 @@ impl Catalog {
                     rev_id,
                 ],
             )?;
+            if inserted == 0 {
+                // Another import cataloged the same file while this one was reading the disk.
+                duplicate_count += 1;
+                continue;
+            }
             tx.execute(
                 r#"
                 INSERT INTO revision (id, foto_id, numero, etiqueta, receta_json, motor, fecha)
@@ -574,66 +723,22 @@ impl Catalog {
             added_ids,
             added_count,
             duplicate_count,
-            skipped_count,
-            errors,
-            removable_media_detected: removable,
+            skipped_count: plan.skipped_count,
+            errors: plan.errors,
+            removable_media_detected: plan.removable_media_detected,
         })
     }
 
     pub fn list_photos(&self, filter: &PhotoFilter) -> EngineResult<Vec<PhotoRecord>> {
-        let mut stmt = self.conn.prepare(
-            r#"
-            SELECT f.id, f.ruta, f.carpeta, f.nombre_archivo, f.huella, f.formato, f.es_raw,
-                   f.ancho, f.alto, f.orientacion, f.tiene_alfa, f.perfil_icc,
-                   f.aviso_srgb_asumido, f.modelo_camara, f.fecha_captura, f.fecha_importacion,
-                   f.estrellas, f.favorita, f.editada, f.revision_activa_id,
-                   COALESCE(r.numero, 0)
-            FROM foto f
-            LEFT JOIN revision r ON r.id = f.revision_activa_id
-            "#,
-        )?;
-
-        let thumb_map = self.load_thumbnail_map()?;
-        let rows = stmt.query_map([], |row| {
-            let path: String = row.get(1)?;
-            let id: String = row.get(0)?;
-            let is_raw = row.get::<_, i64>(6)? != 0;
-            let icc_profile_name: Option<String> = row.get(11)?;
-            let camera_model: Option<String> = row.get(13)?;
-            let camera_archetype = CameraMakeArchetype::detect(None, camera_model.as_deref());
-            let detected_color_space =
-                classify_icc_description(icc_profile_name.as_deref(), is_raw);
-            let recommended_profile = camera_archetype.recommended_profile(detected_color_space);
-            let is_missing = !Path::new(&path).exists();
-            Ok(PhotoRecord {
-                id: id.clone(),
-                path,
-                folder: row.get(2)?,
-                file_name: row.get(3)?,
-                fingerprint: row.get(4)?,
-                format: row.get(5)?,
-                is_raw,
-                width: row.get(7)?,
-                height: row.get(8)?,
-                orientation: row.get(9)?,
-                has_alpha: row.get::<_, i64>(10)? != 0,
-                icc_profile_name,
-                assumed_srgb_warning: row.get::<_, i64>(12)? != 0,
-                camera_model,
-                captured_at: row.get(14)?,
-                imported_at: row.get(15)?,
-                stars: row.get::<_, u8>(16)?,
-                is_favorite: row.get::<_, i64>(17)? != 0,
-                is_edited: row.get::<_, i64>(18)? != 0,
-                is_missing,
-                active_revision_id: row.get(19)?,
-                active_revision_number: row.get(20)?,
-                thumbnail_path: thumb_map.get(&id).cloned(),
-                camera_archetype,
-                detected_color_space,
-                recommended_profile,
-            })
+        let mut stmt = self.conn.prepare(PHOTO_SELECT)?;
+        let rows = stmt.query_map(params![ENGINE_VERSION], |row| {
+            map_photo_row(row, &self.cache_dir)
         })?;
+        let search = filter
+            .search_name
+            .as_deref()
+            .map(|q| q.trim().to_lowercase())
+            .filter(|q| !q.is_empty());
 
         let mut list = Vec::new();
         for item in rows {
@@ -649,15 +754,11 @@ impl Catalog {
             if filter.edited_only && !photo.is_edited {
                 continue;
             }
-            if filter.missing_only && !photo.is_missing {
-                continue;
-            }
             if photo.stars < filter.min_stars {
                 continue;
             }
-            if let Some(ref q) = filter.search_name {
-                let ql = q.trim().to_lowercase();
-                if !ql.is_empty() && !photo.file_name.to_lowercase().contains(&ql) {
+            if let Some(ref q) = search {
+                if !photo.file_name.to_lowercase().contains(q) {
                     continue;
                 }
             }
@@ -676,8 +777,16 @@ impl Catalog {
             list.push(photo);
         }
 
+        // Touch the disk only for photos that passed the other filters, and in parallel: on network or
+        // sleeping external drives each check can take tens of milliseconds.
+        list.par_iter_mut()
+            .for_each(|photo| photo.is_missing = !Path::new(&photo.path).exists());
+        if filter.missing_only {
+            list.retain(|photo| photo.is_missing);
+        }
+
         match filter.sort_by.as_deref() {
-            Some("name_asc") => list.sort_by(|a, b| a.file_name.to_lowercase().cmp(&b.file_name.to_lowercase())),
+            Some("name_asc") => list.sort_by_cached_key(|p| p.file_name.to_lowercase()),
             Some("stars_desc") => list.sort_by(|a, b| b.stars.cmp(&a.stars).then(a.file_name.cmp(&b.file_name))),
             Some("date_desc") => list.sort_by(|a, b| {
                 let da = a.captured_at.as_deref().unwrap_or(&a.imported_at);
@@ -698,10 +807,16 @@ impl Catalog {
     }
 
     pub fn get_photo(&self, photo_id: &str) -> EngineResult<PhotoRecord> {
-        let all = self.list_photos(&PhotoFilter::default())?;
-        all.into_iter()
-            .find(|p| p.id == photo_id)
-            .ok_or(EngineError::PhotoMissing)
+        let mut photo = self
+            .conn
+            .prepare_cached(&format!("{PHOTO_SELECT} WHERE f.id = ?2"))?
+            .query_row(params![ENGINE_VERSION, photo_id], |row| {
+                map_photo_row(row, &self.cache_dir)
+            })
+            .optional()?
+            .ok_or(EngineError::PhotoMissing)?;
+        photo.is_missing = !Path::new(&photo.path).exists();
+        Ok(photo)
     }
 
     pub fn list_folders(&self) -> EngineResult<Vec<FolderSummary>> {
@@ -763,16 +878,7 @@ impl Catalog {
         let tx = self.conn.transaction()?;
         let mut removed = 0usize;
         for id in photo_ids {
-            // Also delete associated cache files safely
-            let mut stmt = tx.prepare("SELECT archivo_cache FROM cache WHERE foto_id = ?1")?;
-            let files: Vec<String> = stmt
-                .query_map(params![id], |r| r.get(0))?
-                .filter_map(|r| r.ok())
-                .collect();
-            drop(stmt);
-            for rel in files {
-                let _ = std::fs::remove_file(self.cache_dir.join(rel));
-            }
+            discard_photo_cache(&tx, &self.cache_dir, id)?;
             removed += tx.execute("DELETE FROM foto WHERE id = ?1", params![id])?;
         }
         tx.commit()?;
@@ -806,6 +912,20 @@ impl Catalog {
         }
 
         let new_key = canonical_path_key(new_path)?;
+        let owner: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT nombre_archivo FROM foto WHERE ruta_clave = ?1 AND id <> ?2",
+                params![new_key, photo_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(name) = owner {
+            return Err(EngineError::InvalidFormat {
+                detail: format!("'{}' ya está en el catálogo como otra fotografía", name),
+            });
+        }
+        let (meta, actual_fp) = inspect_photo(new_path)?;
         let canon_display =
             display_path_string(&std::fs::canonicalize(new_path).unwrap_or_else(|_| new_path.to_path_buf()));
         let folder_display = Path::new(&canon_display)
@@ -817,10 +937,38 @@ impl Catalog {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
 
-        self.conn.execute(
-            "UPDATE foto SET ruta = ?1, ruta_clave = ?2, carpeta = ?3, nombre_archivo = ?4, huella = ?5 WHERE id = ?6",
-            params![canon_display, new_key, folder_display, file_name, actual_fp, photo_id],
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            r#"
+            UPDATE foto SET
+                ruta = ?1, ruta_clave = ?2, carpeta = ?3, nombre_archivo = ?4, huella = ?5,
+                formato = ?6, es_raw = ?7, ancho = ?8, alto = ?9, orientacion = ?10,
+                tiene_alfa = ?11, perfil_icc = ?12, aviso_srgb_asumido = ?13,
+                modelo_camara = ?14, fecha_captura = ?15
+            WHERE id = ?16
+            "#,
+            params![
+                canon_display,
+                new_key,
+                folder_display,
+                file_name,
+                actual_fp,
+                meta.format.label(),
+                meta.is_raw,
+                meta.width,
+                meta.height,
+                meta.exif_orientation,
+                meta.has_alpha,
+                meta.icc_profile_name,
+                meta.assumed_srgb_warning,
+                meta.camera_model,
+                meta.captured_at,
+                photo_id
+            ],
         )?;
+        // The previous thumbnail may belong to a different picture (forced relink).
+        discard_photo_cache(&tx, &self.cache_dir, photo_id)?;
+        tx.commit()?;
 
         self.get_photo(photo_id)
     }
@@ -873,6 +1021,30 @@ impl Catalog {
         Ok(history)
     }
 
+    /// Lists ordered revision history without loading the recipes (RF30).
+    pub fn list_history(&self, photo_id: &str) -> EngineResult<Vec<RevisionSummary>> {
+        let mut stmt = self.conn.prepare_cached(
+            r#"
+            SELECT r.id, r.foto_id, r.numero, r.etiqueta, r.motor, r.fecha,
+                   r.id = f.revision_activa_id
+            FROM revision r JOIN foto f ON f.id = r.foto_id
+            WHERE r.foto_id = ?1 ORDER BY r.numero ASC
+            "#,
+        )?;
+        let rows = stmt.query_map(params![photo_id], |row| {
+            Ok(RevisionSummary {
+                id: row.get(0)?,
+                photo_id: row.get(1)?,
+                number: row.get(2)?,
+                label: row.get(3)?,
+                engine_version: row.get(4)?,
+                created_at: row.get(5)?,
+                is_active: row.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Atomically commits a new confirmed revision for a photo, truncating any redo branch (RF30, RF31).
     pub fn commit_recipe(
         &mut self,
@@ -886,15 +1058,36 @@ impl Catalog {
         let new_rev_id = Uuid::new_v4().to_string();
 
         let tx = self.conn.transaction()?;
-        let active_num: i64 = tx.query_row(
+        let (active_id, active_num, active_label, active_json, active_engine, active_date): (
+            String,
+            i64,
+            String,
+            String,
+            u32,
+            String,
+        ) = tx.query_row(
             r#"
-            SELECT r.numero FROM foto f
+            SELECT r.id, r.numero, r.etiqueta, r.receta_json, r.motor, r.fecha FROM foto f
             JOIN revision r ON r.id = f.revision_activa_id
             WHERE f.id = ?1
             "#,
             params![photo_id],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )?;
+
+        // Confirming a control without changing anything must not add a step nor discard the redo branch.
+        if active_json == recipe_json {
+            return Ok(RevisionRecord {
+                id: active_id,
+                photo_id: photo_id.to_string(),
+                number: active_num,
+                label: active_label,
+                recipe: recipe.clone(),
+                engine_version: active_engine,
+                created_at: active_date,
+                is_active: true,
+            });
+        }
 
         // Truncate redo branch strictly for this photo (RF30: other photos stay untouched!)
         tx.execute(
@@ -1064,9 +1257,10 @@ impl Catalog {
         let tx = self.conn.transaction()?;
 
         // Store previous active revision IDs so entire batch can be reverted atomically (RF34)
-        let mut prev_states: Vec<(String, String, i64)> = Vec::with_capacity(target_photo_ids.len());
+        let mut prev_states: Vec<BatchPreviousState> = Vec::with_capacity(target_photo_ids.len());
+        let mut seen = HashSet::new();
 
-        for photo_id in target_photo_ids {
+        for photo_id in target_photo_ids.iter().filter(|id| seen.insert(id.as_str())) {
             let (prev_rev_id, prev_num, prev_json): (String, i64, String) = tx
                 .query_row(
                     "SELECT r.id, r.numero, r.receta_json FROM foto f JOIN revision r ON r.id = f.revision_activa_id WHERE f.id = ?1",
@@ -1097,8 +1291,9 @@ impl Catalog {
                 "UPDATE foto SET revision_activa_id = ?1, editada = ?2 WHERE id = ?3",
                 params![new_rev_id, edited, photo_id],
             )?;
-            prev_states.push((photo_id.clone(), prev_rev_id, next_num));
+            prev_states.push((photo_id.clone(), prev_rev_id, next_num, new_rev_id));
         }
+        let affected_photo_ids = prev_states.iter().map(|s| s.0.clone()).collect();
 
         let groups_json = serde_json::to_string(groups).unwrap();
         let prev_json = serde_json::to_string(&prev_states).unwrap();
@@ -1110,13 +1305,14 @@ impl Catalog {
 
         Ok(BatchApplyResult {
             batch_op_id,
-            affected_photo_ids: target_photo_ids.to_vec(),
+            affected_photo_ids,
             groups: groups.to_vec(),
         })
     }
 
     /// Atomically reverts a collective batch operation as one single operation (RF34).
-    pub fn revert_batch_operation(&mut self, batch_op_id: &str) -> EngineResult<Vec<String>> {
+    /// Photos edited again after the batch are left untouched so no later work is ever destroyed.
+    pub fn revert_batch_operation(&mut self, batch_op_id: &str) -> EngineResult<BatchRevertResult> {
         let tx = self.conn.transaction()?;
         let prev_json: String = tx
             .query_row(
@@ -1128,31 +1324,46 @@ impl Catalog {
                 detail: "Operación en lote no encontrada o ya revertida".into(),
             })?;
 
-        let prev_states: Vec<(String, String, i64)> = serde_json::from_str(&prev_json)
-            .map_err(|e| EngineError::Database(e.to_string()))?;
+        let prev_states = parse_batch_states(&prev_json)?;
 
-        let mut reverted_ids = Vec::with_capacity(prev_states.len());
-        for (photo_id, prev_rev_id, added_num) in prev_states {
-            let exists: Option<String> = tx
+        let mut result = BatchRevertResult::default();
+        for (photo_id, prev_rev_id, added_num, batch_rev_id) in prev_states {
+            let active: Option<(String, i64)> = tx
+                .query_row(
+                    "SELECT r.id, r.numero FROM foto f JOIN revision r ON r.id = f.revision_activa_id WHERE f.id = ?1",
+                    params![photo_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((active_id, active_num)) = active else {
+                continue; // Removed from the catalog since then.
+            };
+            if active_num < added_num {
+                continue; // The user already undid the batch on this photo.
+            }
+            let batch_is_active =
+                active_num == added_num && (batch_rev_id.is_empty() || active_id == batch_rev_id);
+            let previous: Option<String> = tx
                 .query_row(
                     "SELECT receta_json FROM revision WHERE id = ?1 AND foto_id = ?2",
                     params![prev_rev_id, photo_id],
                     |r| r.get(0),
                 )
                 .optional()?;
-            if let Some(json) = exists {
-                let recipe = Recipe::from_json_strict(&json).unwrap_or_default();
-                let edited = if recipe.is_edited() { 1 } else { 0 };
-                tx.execute(
-                    "UPDATE foto SET revision_activa_id = ?1, editada = ?2 WHERE id = ?3",
-                    params![prev_rev_id, edited, photo_id],
-                )?;
-                tx.execute(
-                    "DELETE FROM revision WHERE foto_id = ?1 AND numero >= ?2",
-                    params![photo_id, added_num],
-                )?;
-                reverted_ids.push(photo_id);
-            }
+            let (true, Some(json)) = (batch_is_active, previous) else {
+                result.skipped_photo_ids.push(photo_id);
+                continue;
+            };
+            let edited = Recipe::from_json_strict(&json)?.is_edited();
+            tx.execute(
+                "UPDATE foto SET revision_activa_id = ?1, editada = ?2 WHERE id = ?3",
+                params![prev_rev_id, edited, photo_id],
+            )?;
+            tx.execute(
+                "DELETE FROM revision WHERE foto_id = ?1 AND numero >= ?2",
+                params![photo_id, added_num],
+            )?;
+            result.reverted_photo_ids.push(photo_id);
         }
 
         tx.execute(
@@ -1160,7 +1371,7 @@ impl Catalog {
             params![batch_op_id],
         )?;
         tx.commit()?;
-        Ok(reverted_ids)
+        Ok(result)
     }
 
     // ---- Presets (Ajuste, Table 13, RF32) ----
@@ -1277,6 +1488,23 @@ impl Catalog {
             photo_id, revision_id, scale, profile, ENGINE_VERSION
         );
         let now = Utc::now().to_rfc3339();
+
+        // Only the latest revision is worth keeping per scale: drop the files it supersedes.
+        let superseded: Vec<(String, String)> = self
+            .conn
+            .prepare_cached(
+                "SELECT clave, archivo_cache FROM cache WHERE foto_id = ?1 AND escala = ?2 AND perfil = ?3 AND clave <> ?4",
+            )?
+            .query_map(params![photo_id, scale, profile, key], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (old_key, old_file) in superseded {
+            if old_file != rel_filename {
+                let _ = std::fs::remove_file(self.cache_dir.join(old_file));
+            }
+            self.conn
+                .execute("DELETE FROM cache WHERE clave = ?1", params![old_key])?;
+        }
+
         self.conn.execute(
             r#"
             INSERT OR REPLACE INTO cache
@@ -1324,24 +1552,6 @@ impl Catalog {
             }
         }
         Ok(None)
-    }
-
-    fn load_thumbnail_map(&self) -> EngineResult<HashMap<String, String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT foto_id, archivo_cache FROM cache WHERE escala = 'thumb' AND version_motor = ?1",
-        )?;
-        let rows = stmt.query_map(params![ENGINE_VERSION], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        let mut map = HashMap::new();
-        for row in rows {
-            let (photo_id, rel) = row?;
-            let full = self.cache_dir.join(&rel);
-            if full.exists() {
-                map.insert(photo_id, display_path_string(&full));
-            }
-        }
-        Ok(map)
     }
 
     pub fn cache_stats(&self) -> EngineResult<CacheStats> {

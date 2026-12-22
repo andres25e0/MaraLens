@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Copy,
   Crop,
@@ -23,11 +23,47 @@ import type {
   PhotoRecord,
   Recipe,
 } from "../types/maralens";
-import { createPhotoGeometryMapper } from "../utils/geometry";
+import { targetAspectRatio } from "../utils/format";
+import {
+  createPhotoGeometryMapper,
+  nominalBaseDims,
+  orientedPhotoDims,
+  resizeCrop,
+  type CropCorner,
+} from "../utils/geometry";
+import { useEvent } from "../utils/hooks";
 import type { BrushToolConfig } from "./MasksPanel";
+
+type MaskHandle = "rad_center" | "rad_rx" | "rad_ry" | "rad_rotate" | "lin_start" | "lin_end";
+
+function paintFrame(canvas: HTMLCanvasElement, frame: DecodedRenderFrame, showClipping: boolean) {
+  const { width, height } = frame.header;
+  if (canvas.width !== width || canvas.height !== height) {
+    canvas.width = width;
+    canvas.height = height;
+  }
+  let pixels = frame.rgba;
+  if (showClipping) {
+    pixels = new Uint8ClampedArray(frame.rgba);
+    // One 32-bit read per pixel (little-endian ABGR) instead of four byte reads.
+    const words = new Uint32Array(pixels.buffer);
+    for (let i = 0; i < words.length; i++) {
+      const px = words[i];
+      if (px >>> 24 === 0) continue;
+      const r = px & 255;
+      const g = (px >>> 8) & 255;
+      const b = (px >>> 16) & 255;
+      if (r === 255 || g === 255 || b === 255) words[i] = 0xff3030ff;
+      else if (r === 0 && g === 0 && b === 0) words[i] = 0xffff8028;
+    }
+  }
+  canvas.getContext("2d")?.putImageData(new ImageData(pixels, width, height), 0, 0);
+}
 
 interface ViewportCanvasProps {
   activePhoto: PhotoRecord | null;
+  /** Shown while the first render of a photo is on its way. */
+  thumbUrl: string | null;
   recipe: Recipe;
   frame: DecodedRenderFrame | null;
   originalFrame: DecodedRenderFrame | null;
@@ -48,6 +84,7 @@ interface ViewportCanvasProps {
     scale: number,
     pan: { x: number; y: number }
   ) => void;
+  onViewScaleChange: (scale: number) => void;
   onSampleEyedropper: (normX: number, normY: number) => void;
   onCommitCrop: (crop: Recipe["geometry"]["crop"]) => void;
   onDetectObjectBox: (seedX: number, seedY: number, boxW: number, boxH: number) => void;
@@ -67,8 +104,9 @@ interface ViewportCanvasProps {
   onTogglePanel: (which: "left" | "right" | "bottom") => void;
 }
 
-export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
+export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
   activePhoto,
+  thumbUrl,
   recipe,
   frame,
   originalFrame,
@@ -85,6 +123,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   zoomScale,
   pan,
   onZoomChange,
+  onViewScaleChange,
   onSampleEyedropper,
   onCommitCrop,
   onDetectObjectBox,
@@ -105,6 +144,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 }) => {
   const stageRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const originalCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [stageSize, setStageSize] = useState({ w: 800, h: 600 });
   const [spaceDown, setSpaceDown] = useState(false);
   const [panDrag, setPanDrag] = useState<{
@@ -116,7 +156,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [splitRatio, setSplitRatio] = useState(0.5);
   const [draftCrop, setDraftCrop] = useState(recipe.geometry.crop);
   const [cropDrag, setCropDrag] = useState<{
-    mode: "move" | "nw" | "ne" | "sw" | "se";
+    mode: "move" | CropCorner;
     startX: number;
     startY: number;
     orig: Recipe["geometry"]["crop"];
@@ -132,9 +172,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
   const [brushStrokePoints, setBrushStrokePoints] = useState<[number, number][] | null>(null);
   const [cursorNorm, setCursorNorm] = useState<{ x: number; y: number } | null>(null);
   const [maskHandleDrag, setMaskHandleDrag] = useState<{
-    handle: "rad_center" | "rad_rx" | "rad_ry" | "rad_rotate" | "lin_start" | "lin_end";
+    handle: MaskHandle;
     origMask: MaskLayer;
   } | null>(null);
+  /** Latest position of the mask handle being dragged; null until it actually moves. */
+  const movedMaskRef = useRef<MaskLayer | null>(null);
 
   useEffect(() => {
     setDraftCrop(recipe.geometry.crop);
@@ -168,44 +210,85 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         setSpaceDown(true);
       }
     };
+    const release = () => {
+      setSpaceDown(false);
+      setPanDrag(null);
+    };
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === "Space") {
-        setSpaceDown(false);
-        setPanDrag(null);
-      }
+      if (e.code === "Space") release();
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    // Switching to another window swallows the key release.
+    window.addEventListener("blur", release);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", release);
     };
   }, []);
 
-  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-  const imgW = frame?.header.width ?? 1;
-  const imgH = frame?.header.height ?? 1;
-  const physical100CssW = imgW / dpr;
-  const physical100CssH = imgH / dpr;
+  // While another photo loads, `frame` still belongs to the previous one: never edit on top of it.
+  const isShown = (f: DecodedRenderFrame | null) =>
+    f !== null && activePhoto !== null && !activePhoto.is_missing && f.header.photo_id === activePhoto.id;
+  const liveFrame = isShown(frame) ? frame : null;
+  const liveOriginal = beforeAfterMode !== "off" && isShown(originalFrame) ? originalFrame : null;
+
+  // Exact photo-space <-> viewport-space mapper matching Rust `ViewportPhotoMapper`, measured in
+  // full-resolution pixels so zoom means the same whichever preview size is on screen.
+  const frameBaseW = liveFrame?.header.base_width ?? activePhoto?.width ?? 1;
+  const frameBaseH = liveFrame?.header.base_height ?? activePhoto?.height ?? 1;
+  const shownGeometry = liveFrame?.geometry ?? recipe.geometry;
+  const photoMapper = useMemo(() => {
+    const [w, h] = activePhoto
+      ? nominalBaseDims(activePhoto, frameBaseW, frameBaseH)
+      : [frameBaseW, frameBaseH];
+    return createPhotoGeometryMapper(w, h, shownGeometry);
+  }, [activePhoto, frameBaseW, frameBaseH, shownGeometry]);
+
+  const dpr = window.devicePixelRatio || 1;
+  const physical100CssW = photoMapper.outW / dpr;
+  const physical100CssH = photoMapper.outH / dpr;
 
   const pad = 28;
   const fitScale = Math.min(
-    Math.max(0.05, (stageSize.w - pad * 2) / Math.max(1, physical100CssW)),
-    Math.max(0.05, (stageSize.h - pad * 2) / Math.max(1, physical100CssH))
+    Math.max(0.01, (stageSize.w - pad * 2) / physical100CssW),
+    Math.max(0.01, (stageSize.h - pad * 2) / physical100CssH)
   );
+  const minScale = Math.min(1, fitScale * 0.5);
+  const maxScale = Math.max(8, fitScale * 2);
 
   const effectiveScale =
     zoomMode === "fit" ? fitScale : zoomMode === "100" ? 1.0 : zoomScale;
   const dispW = physical100CssW * effectiveScale;
   const dispH = physical100CssH * effectiveScale;
+  const showsNativePixels = liveFrame !== null && liveFrame.header.width >= photoMapper.outW;
 
-  // Exact photo-space <-> viewport-space mapper matching Rust `ViewportPhotoMapper`!
-  const basePhotoW = frame?.header.base_width ?? activePhoto?.width ?? imgW;
-  const basePhotoH = frame?.header.base_height ?? activePhoto?.height ?? imgH;
-  const photoMapper = useMemo(
-    () => createPhotoGeometryMapper(basePhotoW, basePhotoH, recipe.geometry),
-    [basePhotoW, basePhotoH, recipe.geometry]
-  );
+  useEffect(() => {
+    onViewScaleChange(effectiveScale);
+  }, [effectiveScale, onViewScaleChange]);
+
+  const clampPan = (x: number, y: number, scale: number) => {
+    const maxX = Math.max(0, (physical100CssW * scale - stageSize.w) / 2 + 80);
+    const maxY = Math.max(0, (physical100CssH * scale - stageSize.h) / 2 + 80);
+    return {
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  };
+
+  /** Zooms keeping the point (cx, cy), relative to the stage center, under the cursor. */
+  const zoomTo = (scale: number, cx = 0, cy = 0) => {
+    const wanted = Math.max(minScale, Math.min(maxScale, scale));
+    const isNear100 = Math.abs(wanted - 1.0) < 0.03;
+    const next = isNear100 ? 1.0 : wanted;
+    const ratio = next / effectiveScale;
+    onZoomChange(
+      isNear100 ? "100" : "custom",
+      next,
+      clampPan(cx - (cx - pan.x) * ratio, cy - (cy - pan.y) * ratio, next)
+    );
+  };
 
   const clientToImageNorm = (clientX: number, clientY: number): [number, number] | null => {
     const canvas = canvasRef.current;
@@ -217,104 +300,53 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     return [Math.max(0, Math.min(1, nx)), Math.max(0, Math.min(1, ny))];
   };
 
-  useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas || !frame) return;
-    const w = frame.header.width;
-    const h = frame.header.height;
-    if (canvas.width !== w || canvas.height !== h) {
-      canvas.width = w;
-      canvas.height = h;
-    }
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    const activeRgba =
-      beforeAfterMode === "hold" &&
-      originalFrame &&
-      originalFrame.header.width === w &&
-      originalFrame.header.height === h
-        ? originalFrame.rgba
-        : frame.rgba;
-
-    const needsPixelMutation =
-      (beforeAfterMode === "split" &&
-        originalFrame &&
-        originalFrame.header.width === w &&
-        originalFrame.header.height === h) ||
-      showClippingOverlay;
-
-    // Zero-copy fast path: pass activeRgba directly into ImageData (saves 5.76 MB copy every frame!)
-    let pixels: Uint8ClampedArray<ArrayBuffer>;
-    if (!needsPixelMutation && activeRgba.buffer instanceof ArrayBuffer) {
-      pixels = activeRgba as Uint8ClampedArray<ArrayBuffer>;
-    } else {
-      pixels = new Uint8ClampedArray(activeRgba);
-      if (
-        beforeAfterMode === "split" &&
-        originalFrame &&
-        originalFrame.header.width === w &&
-        originalFrame.header.height === h
-      ) {
-        const splitX = Math.round(w * splitRatio);
-        for (let y = 0; y < h; y++) {
-          const rowOffset = y * w * 4;
-          const copyEnd = rowOffset + splitX * 4;
-          pixels.set(originalFrame.rgba.subarray(rowOffset, copyEnd), rowOffset);
-        }
-      }
-
-      if (showClippingOverlay) {
-        for (let i = 0; i < pixels.length; i += 4) {
-          const r = pixels[i];
-          const g = pixels[i + 1];
-          const b = pixels[i + 2];
-          if (r === 255 || g === 255 || b === 255) {
-            pixels[i] = 255;
-            pixels[i + 1] = 48;
-            pixels[i + 2] = 48;
-          } else if (r === 0 && g === 0 && b === 0) {
-            pixels[i] = 40;
-            pixels[i + 1] = 128;
-            pixels[i + 2] = 255;
-          }
-        }
-      }
-    }
-
-    const imgData = new ImageData(pixels, w, h);
-    ctx.putImageData(imgData, 0, 0);
-  }, [frame, originalFrame, beforeAfterMode, splitRatio, showClippingOverlay]);
-
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!frame || !stageRef.current) return;
-    e.preventDefault();
-    const rect = stageRef.current.getBoundingClientRect();
-    const cx = e.clientX - rect.left - rect.width / 2;
-    const cy = e.clientY - rect.top - rect.height / 2;
-
-    const factor = e.deltaY < 0 ? 1.18 : 1 / 1.18;
-    const nextScale = Math.max(fitScale * 0.5, Math.min(8.0, effectiveScale * factor));
-    const ratio = nextScale / effectiveScale;
-
-    const nextPanX = cx - (cx - pan.x) * ratio;
-    const nextPanY = cy - (cy - pan.y) * ratio;
-
-    const maxPanX = Math.max(0, (physical100CssW * nextScale - rect.width) / 2 + 80);
-    const maxPanY = Math.max(0, (physical100CssH * nextScale - rect.height) / 2 + 80);
-    const clampedX = Math.max(-maxPanX, Math.min(maxPanX, nextPanX));
-    const clampedY = Math.max(-maxPanY, Math.min(maxPanY, nextPanY));
-
-    const isNear100 = Math.abs(nextScale - 1.0) < 0.03;
-    onZoomChange(isNear100 ? "100" : "custom", isNear100 ? 1.0 : nextScale, {
-      x: clampedX,
-      y: clampedY,
-    });
+  const isOverImage = (clientX: number, clientY: number): boolean => {
+    const rect = canvasRef.current?.getBoundingClientRect();
+    return (
+      rect !== undefined &&
+      clientX >= rect.left &&
+      clientX <= rect.right &&
+      clientY >= rect.top &&
+      clientY <= rect.bottom
+    );
   };
+
+  useLayoutEffect(() => {
+    if (canvasRef.current && liveFrame) {
+      paintFrame(canvasRef.current, liveFrame, showClippingOverlay);
+    }
+  }, [liveFrame, showClippingOverlay]);
+
+  useLayoutEffect(() => {
+    if (originalCanvasRef.current && liveOriginal) {
+      paintFrame(originalCanvasRef.current, liveOriginal, showClippingOverlay);
+    }
+  }, [liveOriginal, showClippingOverlay]);
+
+  // React registers wheel listeners as passive, which cannot stop the page from scrolling.
+  const handleWheel = useEvent((e: WheelEvent) => {
+    if (!liveFrame || !stageRef.current) return;
+    e.preventDefault();
+    if (e.deltaY === 0) return;
+    const rect = stageRef.current.getBoundingClientRect();
+    zoomTo(
+      effectiveScale * (e.deltaY < 0 ? 1.18 : 1 / 1.18),
+      e.clientX - rect.left - rect.width / 2,
+      e.clientY - rect.top - rect.height / 2
+    );
+  });
+  useEffect(() => {
+    const el = stageRef.current;
+    if (!el) return;
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleWheel);
+  }, [handleWheel]);
 
   const canBrushNow =
     masksTabActive &&
     brushConfig.active &&
+    !objectPickActive &&
+    !eyedropperActive &&
     !spaceDown &&
     activeMask !== null &&
     (activeMask.kind.type === "brush" ||
@@ -325,7 +357,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       activeMask.kind.type === "auto_layer");
 
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!frame) return;
+    if (!liveFrame) return;
 
     // 1. Spacebar + drag OR middle button drag to pan (RF09)
     if ((spaceDown && e.button === 0) || e.button === 1) {
@@ -340,33 +372,46 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       return;
     }
 
-    if (e.button !== 0) return;
+    if (e.button !== 0 || !isOverImage(e.clientX, e.clientY)) return;
+    const pt = clientToImageNorm(e.clientX, e.clientY);
+    if (!pt) return;
 
-    // 2. Eyedropper click sampling (RF20)
     if (eyedropperActive) {
-      const pt = clientToImageNorm(e.clientX, e.clientY);
-      if (pt) onSampleEyedropper(pt[0], pt[1]);
-      return;
+      // 2. Eyedropper click sampling (RF20)
+      onSampleEyedropper(pt[0], pt[1]);
+    } else if (masksTabActive && objectPickActive) {
+      // 3. Automatic Object Detection Click / Drag Box!
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setObjBoxDrag({ x0: pt[0], y0: pt[1], x1: pt[0], y1: pt[1] });
+    } else if (canBrushNow) {
+      // 4. Freehand Mask Brush / Refine Brush painting!
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setBrushStrokePoints([pt]);
     }
+  };
 
-    // 3. Automatic Object Detection Click / Drag Box!
-    if (masksTabActive && objectPickActive) {
-      const pt = clientToImageNorm(e.clientX, e.clientY);
-      if (pt) {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        setObjBoxDrag({ x0: pt[0], y0: pt[1], x1: pt[0], y1: pt[1] });
-      }
-      return;
-    }
+  /** Starts dragging an on-canvas handle; the stage captures the pointer so it never gets stuck. */
+  const captureForHandle = (e: React.PointerEvent): boolean => {
+    if (e.button !== 0 || spaceDown || eyedropperActive) return false;
+    e.stopPropagation();
+    stageRef.current?.setPointerCapture(e.pointerId);
+    return true;
+  };
 
-    // 4. Freehand Mask Brush / Refine Brush painting!
-    if (canBrushNow) {
-      const pt = clientToImageNorm(e.clientX, e.clientY);
-      if (pt) {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        setBrushStrokePoints([pt]);
-      }
-    }
+  const startMaskDrag = (e: React.PointerEvent, handle: MaskHandle, origMask: MaskLayer) => {
+    if (!captureForHandle(e)) return;
+    movedMaskRef.current = null;
+    setMaskHandleDrag({ handle, origMask });
+  };
+
+  const startCropDrag = (e: React.PointerEvent, mode: "move" | CropCorner) => {
+    if (!captureForHandle(e)) return;
+    setCropDrag({ mode, startX: e.clientX, startY: e.clientY, orig: draftCrop });
+  };
+
+  const previewMask = (next: MaskLayer) => {
+    movedMaskRef.current = next;
+    onUpdateActiveMaskPreview(next);
   };
 
   const handleStagePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -378,12 +423,15 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
     }
 
     if (panDrag) {
-      const dx = e.clientX - panDrag.startX;
-      const dy = e.clientY - panDrag.startY;
-      onZoomChange(zoomMode === "fit" ? "custom" : zoomMode, effectiveScale, {
-        x: panDrag.origX + dx,
-        y: panDrag.origY + dy,
-      });
+      onZoomChange(
+        zoomMode === "fit" ? "custom" : zoomMode,
+        effectiveScale,
+        clampPan(
+          panDrag.origX + e.clientX - panDrag.startX,
+          panDrag.origY + e.clientY - panDrag.startY,
+          effectiveScale
+        )
+      );
       return;
     }
 
@@ -394,7 +442,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
 
     if (brushStrokePoints && normPt) {
       const last = brushStrokePoints[brushStrokePoints.length - 1];
-      if (Math.hypot(normPt[0] - last[0], normPt[1] - last[1]) > 0.008) {
+      const spacing = Math.min(0.008, brushConfig.radius * 0.3);
+      if (Math.hypot(normPt[0] - last[0], normPt[1] - last[1]) > spacing) {
         setBrushStrokePoints([...brushStrokePoints, normPt]);
       }
       return;
@@ -406,7 +455,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       const targetPt = isPS ? photoMapper.viewportToPhoto(normPt[0], normPt[1]) : normPt;
 
       if (m.kind.type === "radial") {
-        let nextKind = { ...m.kind };
+        const nextKind = { ...m.kind };
         if (maskHandleDrag.handle === "rad_center") {
           nextKind.cx = Number(targetPt[0].toFixed(4));
           nextKind.cy = Number(targetPt[1].toFixed(4));
@@ -426,16 +475,18 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             const rad = (-m.kind.rotation_deg * Math.PI) / 180;
             const lx = dxPx * Math.cos(rad) - dyPx * Math.sin(rad);
             const ly = dxPx * Math.sin(rad) + dyPx * Math.cos(rad);
+            const radius = (px: number, side: number) =>
+              Number(Math.max(0.02, Math.min(2, Math.abs(px) / Math.max(1, side))).toFixed(4));
             if (maskHandleDrag.handle === "rad_rx") {
-              nextKind.rx = Number(Math.max(0.02, Math.abs(lx) / Math.max(1, evalW)).toFixed(4));
+              nextKind.rx = radius(lx, evalW);
             } else if (maskHandleDrag.handle === "rad_ry") {
-              nextKind.ry = Number(Math.max(0.02, Math.abs(ly) / Math.max(1, evalH)).toFixed(4));
+              nextKind.ry = radius(ly, evalH);
             }
           }
         }
-        onUpdateActiveMaskPreview({ ...m, kind: nextKind });
+        previewMask({ ...m, kind: nextKind });
       } else if (m.kind.type === "linear") {
-        let nextKind = { ...m.kind };
+        const nextKind = { ...m.kind };
         if (maskHandleDrag.handle === "lin_start") {
           nextKind.x0 = Number(targetPt[0].toFixed(4));
           nextKind.y0 = Number(targetPt[1].toFixed(4));
@@ -443,60 +494,36 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           nextKind.x1 = Number(targetPt[0].toFixed(4));
           nextKind.y1 = Number(targetPt[1].toFixed(4));
         }
-        onUpdateActiveMaskPreview({ ...m, kind: nextKind });
+        previewMask({ ...m, kind: nextKind });
       }
       return;
     }
 
-    if (cropDrag && canvasRef.current) {
-      const rect = canvasRef.current.getBoundingClientRect();
-      const dx = (e.clientX - cropDrag.startX) / Math.max(1, rect.width);
-      const dy = (e.clientY - cropDrag.startY) / Math.max(1, rect.height);
+    if (cropDrag) {
+      const dx = (e.clientX - cropDrag.startX) / Math.max(1, dispW);
+      const dy = (e.clientY - cropDrag.startY) / Math.max(1, dispH);
       const o = cropDrag.orig;
-      let { x, y, w, h } = o;
-
       if (cropDrag.mode === "move") {
-        x = Math.max(0, Math.min(1 - w, o.x + dx));
-        y = Math.max(0, Math.min(1 - h, o.y + dy));
-      } else if (cropDrag.mode === "se") {
-        w = Math.max(0.08, Math.min(1 - o.x, o.w + dx));
-        h = Math.max(0.08, Math.min(1 - o.y, o.h + dy));
-      } else if (cropDrag.mode === "nw") {
-        const nx = Math.max(0, Math.min(o.x + o.w - 0.08, o.x + dx));
-        const ny = Math.max(0, Math.min(o.y + o.h - 0.08, o.y + dy));
-        w = o.w + (o.x - nx);
-        h = o.h + (o.y - ny);
-        x = nx;
-        y = ny;
-      } else if (cropDrag.mode === "ne") {
-        const ny = Math.max(0, Math.min(o.y + o.h - 0.08, o.y + dy));
-        w = Math.max(0.08, Math.min(1 - o.x, o.w + dx));
-        h = o.h + (o.y - ny);
-        y = ny;
-      } else if (cropDrag.mode === "sw") {
-        const nx = Math.max(0, Math.min(o.x + o.w - 0.08, o.x + dx));
-        w = o.w + (o.x - nx);
-        h = Math.max(0.08, Math.min(1 - o.y, o.h + dy));
-        x = nx;
+        setDraftCrop({
+          ...o,
+          x: Number(Math.max(0, Math.min(1 - o.w, o.x + dx)).toFixed(6)),
+          y: Number(Math.max(0, Math.min(1 - o.h, o.y + dy)).toFixed(6)),
+        });
+      } else {
+        const target = targetAspectRatio(
+          o.aspect_mode,
+          o.aspect_portrait,
+          photoMapper.outW,
+          photoMapper.outH
+        );
+        const locked = target === null ? null : target / (photoMapper.outW / photoMapper.outH);
+        setDraftCrop(resizeCrop(o, cropDrag.mode, dx, dy, locked));
       }
-
-      setDraftCrop({
-        ...o,
-        x: Number(x.toFixed(4)),
-        y: Number(y.toFixed(4)),
-        w: Number(w.toFixed(4)),
-        h: Number(h.toFixed(4)),
-      });
     }
   };
 
-  const handleStagePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId);
-    }
-    if (panDrag) {
-      setPanDrag(null);
-    }
+  const handleStagePointerUp = () => {
+    setPanDrag(null);
     if (objBoxDrag) {
       const box = objBoxDrag;
       setObjBoxDrag(null);
@@ -511,18 +538,19 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       const maxX = Math.min(1, Math.max(...corners.map((c) => c[0])));
       const minY = Math.max(0, Math.min(...corners.map((c) => c[1])));
       const maxY = Math.min(1, Math.max(...corners.map((c) => c[1])));
-      const bw = maxX - minX;
-      const bh = maxY - minY;
-      const cx = (minX + maxX) * 0.5;
-      const cy = (minY + maxY) * 0.5;
       // Single click sends small box (< 0.14 => point prompt in SAM); dragged box sends exact photo-space bbox!
-      onDetectObjectBox(cx, cy, Math.max(0.08, bw), Math.max(0.08, bh));
+      onDetectObjectBox(
+        (minX + maxX) * 0.5,
+        (minY + maxY) * 0.5,
+        Math.max(0.08, maxX - minX),
+        Math.max(0.08, maxY - minY)
+      );
     }
     if (brushStrokePoints && brushStrokePoints.length > 0) {
-      const isPS = activeMask?.photo_space === true;
-      const pts: [number, number][] = isPS
-        ? brushStrokePoints.map(([u, v]) => photoMapper.viewportToPhoto(u, v))
-        : brushStrokePoints;
+      const pts: [number, number][] =
+        activeMask?.photo_space === true
+          ? brushStrokePoints.map(([u, v]) => photoMapper.viewportToPhoto(u, v))
+          : brushStrokePoints;
       setBrushStrokePoints(null);
       onAppendBrushStroke({
         points: pts,
@@ -532,14 +560,31 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         erase: brushConfig.erase,
       });
     }
-    if (maskHandleDrag && activeMask) {
+    if (maskHandleDrag) {
+      const moved = movedMaskRef.current;
+      movedMaskRef.current = null;
       setMaskHandleDrag(null);
-      onCommitActiveMask(activeMask, `Mover ${activeMask.name}`);
+      if (moved) onCommitActiveMask(moved, `Mover ${moved.name}`);
     }
     if (cropDrag) {
       setCropDrag(null);
-      onCommitCrop(draftCrop);
+      const c = recipe.geometry.crop;
+      const changed =
+        draftCrop.x !== c.x || draftCrop.y !== c.y || draftCrop.w !== c.w || draftCrop.h !== c.h;
+      if (changed) onCommitCrop(draftCrop);
     }
+  };
+
+  /** The system took the pointer away (touch gesture, alt-tab...): leave everything as it was. */
+  const handleStagePointerCancel = () => {
+    setPanDrag(null);
+    setObjBoxDrag(null);
+    setBrushStrokePoints(null);
+    if (maskHandleDrag && movedMaskRef.current) onUpdateActiveMaskPreview(maskHandleDrag.origMask);
+    movedMaskRef.current = null;
+    setMaskHandleDrag(null);
+    if (cropDrag) setDraftCrop(recipe.geometry.crop);
+    setCropDrag(null);
   };
 
   const cursorStyle = panDrag
@@ -552,7 +597,11 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           ? "none"
           : "default";
 
-  const brushDiaPx = brushConfig.radius * 2 * Math.max(dispW, dispH);
+  // The engine measures the brush against the long edge of the whole photo, not of the cropped view.
+  const brushDiaPx =
+    activeMask?.photo_space === true
+      ? brushConfig.radius * 2 * Math.max(photoMapper.baseW, photoMapper.baseH) * (dispW / photoMapper.outW)
+      : brushConfig.radius * 2 * Math.max(dispW, dispH);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }}>
@@ -560,10 +609,10 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         ref={stageRef}
         className="ml-viewport-stage"
         style={{ cursor: cursorStyle }}
-        onWheel={handleWheel}
         onPointerDown={handleStagePointerDown}
         onPointerMove={handleStagePointerMove}
         onPointerUp={handleStagePointerUp}
+        onPointerCancel={handleStagePointerCancel}
         onPointerLeave={() => setCursorNorm(null)}
         aria-label="Visor de fotografía"
       >
@@ -598,7 +647,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             Haz clic o arrastra un recuadro sobre el objeto que deseas aislar (Esc para cancelar)
           </div>
         )}
-        {canBrushNow && !objectPickActive && (
+        {canBrushNow && (
           <div className="ml-overlay-banner">
             <Paintbrush size={13} color={brushConfig.erase ? "var(--danger-red)" : "var(--accent)"} />
             {brushConfig.erase
@@ -640,10 +689,24 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
           </div>
         )}
 
-        {activePhoto && !activePhoto.is_missing && (
+        {activePhoto && !activePhoto.is_missing && !liveFrame && thumbUrl && (
+          <img
+            src={thumbUrl}
+            alt=""
+            style={{
+              width: stageSize.w - pad * 2,
+              height: stageSize.h - pad * 2,
+              objectFit: "contain",
+              filter: "blur(2px)",
+            }}
+          />
+        )}
+
+        {liveFrame && (
           <div
             style={{
               position: "relative",
+              flexShrink: 0,
               width: dispW,
               height: dispH,
               transform: `translate(${pan.x}px, ${pan.y}px)`,
@@ -658,9 +721,27 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 width: "100%",
                 height: "100%",
                 display: "block",
-                imageRendering: effectiveScale >= 1 ? "pixelated" : "auto",
+                imageRendering: effectiveScale >= 1 && showsNativePixels ? "pixelated" : "auto",
               }}
             />
+
+            {/* The original sits on top, clipped by the compositor: moving the divider repaints nothing */}
+            {liveOriginal && (
+              <canvas
+                ref={originalCanvasRef}
+                style={{
+                  position: "absolute",
+                  inset: 0,
+                  width: "100%",
+                  height: "100%",
+                  pointerEvents: "none",
+                  clipPath:
+                    beforeAfterMode === "split"
+                      ? `inset(0 ${(1 - splitRatio) * 100}% 0 0)`
+                      : undefined,
+                }}
+              />
+            )}
 
             {beforeAfterMode === "split" && (
               <div
@@ -695,17 +776,17 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             {/* Live Brush Stroke Preview + Brush Ring Cursor */}
             {brushStrokePoints && brushStrokePoints.length > 1 && (
               <svg
-                viewBox="0 0 100 100"
+                viewBox={`0 0 ${dispW} ${dispH}`}
                 preserveAspectRatio="none"
                 style={{ position: "absolute", inset: 0, width: "100%", height: "100%", pointerEvents: "none" }}
               >
                 <polyline
                   fill="none"
                   stroke={brushConfig.erase ? "rgba(82,164,255,0.75)" : "rgba(235,60,60,0.65)"}
-                  strokeWidth={brushConfig.radius * 180}
+                  strokeWidth={brushDiaPx}
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  points={brushStrokePoints.map(([x, y]) => `${x * 100},${y * 100}`).join(" ")}
+                  points={brushStrokePoints.map(([x, y]) => `${x * dispW},${y * dispH}`).join(" ")}
                 />
               </svg>
             )}
@@ -787,8 +868,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   {/* Direct Rotate Handle */}
                   <div
                     onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setMaskHandleDrag({ handle: "rad_rotate", origMask: activeMask });
+                      startMaskDrag(e, "rad_rotate", activeMask);
                     }}
                     style={{
                       position: "absolute",
@@ -808,8 +888,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   {/* Center move pin */}
                   <div
                     onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setMaskHandleDrag({ handle: "rad_center", origMask: activeMask });
+                      startMaskDrag(e, "rad_center", activeMask);
                     }}
                     style={{
                       position: "absolute",
@@ -829,8 +908,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   {/* Rotated X-axis radius handle */}
                   <div
                     onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setMaskHandleDrag({ handle: "rad_rx", origMask: activeMask });
+                      startMaskDrag(e, "rad_rx", activeMask);
                     }}
                     style={{
                       position: "absolute",
@@ -850,8 +928,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   {/* Rotated Y-axis radius handle */}
                   <div
                     onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setMaskHandleDrag({ handle: "rad_ry", origMask: activeMask });
+                      startMaskDrag(e, "rad_ry", activeMask);
                     }}
                     style={{
                       position: "absolute",
@@ -897,8 +974,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   </svg>
                   <div
                     onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setMaskHandleDrag({ handle: "lin_start", origMask: activeMask });
+                      startMaskDrag(e, "lin_start", activeMask);
                     }}
                     style={{
                       position: "absolute",
@@ -917,8 +993,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   />
                   <div
                     onPointerDown={(e) => {
-                      e.stopPropagation();
-                      setMaskHandleDrag({ handle: "lin_end", origMask: activeMask });
+                      startMaskDrag(e, "lin_end", activeMask);
                     }}
                     style={{
                       position: "absolute",
@@ -939,8 +1014,8 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
               );
             })()}
 
-            {/* Interactive Crop & Rule-of-Thirds Overlay (RF25, RF26) */}
-            {cropModeActive && (
+            {/* Interactive Crop & Rule-of-Thirds Overlay (RF25, RF26), over the uncropped photo */}
+            {cropModeActive && shownGeometry.crop.w === 1 && shownGeometry.crop.h === 1 && (
               <div style={{ position: "absolute", inset: 0, pointerEvents: "auto" }}>
                 <div
                   style={{
@@ -953,15 +1028,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                     boxShadow: "0 0 0 9999px rgba(0, 0, 0, 0.52)",
                     cursor: "move",
                   }}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    setCropDrag({
-                      mode: "move",
-                      startX: e.clientX,
-                      startY: e.clientY,
-                      orig: draftCrop,
-                    });
-                  }}
+                  onPointerDown={(e) => startCropDrag(e, "move")}
                 >
                   <div
                     style={{
@@ -975,15 +1042,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                   {(["nw", "ne", "sw", "se"] as const).map((corner) => (
                     <div
                       key={corner}
-                      onPointerDown={(e) => {
-                        e.stopPropagation();
-                        setCropDrag({
-                          mode: corner,
-                          startX: e.clientX,
-                          startY: e.clientY,
-                          orig: draftCrop,
-                        });
-                      }}
+                      onPointerDown={(e) => startCropDrag(e, corner)}
                       style={{
                         position: "absolute",
                         width: 12,
@@ -1110,7 +1169,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
         </div>
 
         {activePhoto && (
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flexShrink: 1 }}>
             <button
               type="button"
               className="ml-icon-btn"
@@ -1145,13 +1204,14 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
                 fontSize: 11,
                 color: "var(--text-muted)",
                 maxWidth: 220,
+                minWidth: 0,
                 overflow: "hidden",
                 textOverflow: "ellipsis",
                 whiteSpace: "nowrap",
               }}
-              title={activePhoto.path}
+              title={`${activePhoto.path} · ${orientedPhotoDims(activePhoto).join("×")}`}
             >
-              {activePhoto.file_name} · {activePhoto.width}×{activePhoto.height} · {activePhoto.format}
+              {activePhoto.file_name} · {orientedPhotoDims(activePhoto).join("×")} · {activePhoto.format}
             </span>
           </div>
         )}
@@ -1179,9 +1239,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             className="ml-icon-btn"
             disabled={!activePhoto}
             aria-label="Alejar"
-            onClick={() =>
-              onZoomChange("custom", Math.max(fitScale * 0.5, effectiveScale / 1.25), pan)
-            }
+            onClick={() => zoomTo(effectiveScale / 1.25)}
           >
             <ZoomOut size={14} />
           </button>
@@ -1193,9 +1251,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
             className="ml-icon-btn"
             disabled={!activePhoto}
             aria-label="Acercar"
-            onClick={() =>
-              onZoomChange("custom", Math.min(8.0, effectiveScale * 1.25), pan)
-            }
+            onClick={() => zoomTo(effectiveScale * 1.25)}
           >
             <ZoomIn size={14} />
           </button>
@@ -1203,4 +1259,4 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = ({
       </div>
     </div>
   );
-};
+});

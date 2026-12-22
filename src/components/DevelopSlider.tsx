@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
+import { useDeferred, useEvent } from "../utils/hooks";
 
 interface DevelopSliderProps {
   id: string;
@@ -47,7 +48,10 @@ export const DevelopSlider: React.FC<DevelopSliderProps> = ({
 }) => {
   const [text, setText] = useState<string>(formatDisplay(value, decimals));
   const [isEditingText, setIsEditingText] = useState(false);
-  const [isDragging, setIsDragging] = useState(false);
+  /** Last value previewed but not saved yet. */
+  const pendingRef = useRef<number | null>(null);
+  const cancelTextRef = useRef(false);
+  const draggingRef = useRef(false);
 
   useEffect(() => {
     if (!isEditingText) {
@@ -61,10 +65,53 @@ export const DevelopSlider: React.FC<DevelopSliderProps> = ({
     return Number(snapped.toFixed(Math.max(decimals, 2)));
   };
 
-  const commitValue = (raw: number) => {
+  const preview = (raw: number) => {
     const next = clampAndRound(raw);
+    pendingRef.current = next;
     onPreviewChange(next);
+    return next;
+  };
+
+  const commitPending = useEvent(() => {
+    if (pendingRef.current === null) return;
+    const next = pendingRef.current;
+    pendingRef.current = null;
     onCommitChange(next);
+  });
+
+  // Holding an arrow key is one history step, not one per repetition.
+  const keyboardCommit = useDeferred(commitPending, 400);
+
+  const commitValue = (raw: number) => {
+    keyboardCommit.cancel();
+    preview(raw);
+    commitPending();
+  };
+
+  const nudge = (direction: 1 | -1, large: boolean) => {
+    const next = preview((pendingRef.current ?? value) + direction * step * (large ? 10 : 1));
+    keyboardCommit.schedule();
+    return next;
+  };
+
+  const startDrag = () => {
+    draggingRef.current = true;
+    const finish = () => {
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      draggingRef.current = false;
+      commitPending();
+    };
+    // On the window: the button can be released, or the gesture cancelled, anywhere.
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
+
+  /** Number typed by the user, or null when it is not one. */
+  const parseText = (): number | null => {
+    const clean = text.trim().replace(",", ".");
+    const parsed = Number(clean);
+    return clean !== "" && Number.isFinite(parsed) ? parsed : null;
   };
 
   const handleReset = () => {
@@ -76,28 +123,15 @@ export const DevelopSlider: React.FC<DevelopSliderProps> = ({
   const handleNumberKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     // Page 5: While editing numeric fields, arrows modify the value and NEVER switch photo!
     e.stopPropagation();
-    if (e.key === "ArrowUp" || e.key === "ArrowRight") {
+    if (e.key === "ArrowUp" || e.key === "ArrowDown") {
       e.preventDefault();
-      const mult = e.shiftKey ? 10 : 1;
-      commitValue(value + step * mult);
-    } else if (e.key === "ArrowDown" || e.key === "ArrowLeft") {
-      e.preventDefault();
-      const mult = e.shiftKey ? 10 : 1;
-      commitValue(value - step * mult);
+      setText(formatDisplay(nudge(e.key === "ArrowUp" ? 1 : -1, e.shiftKey), decimals));
     } else if (e.key === "Enter") {
       e.preventDefault();
-      const parsed = Number(text.replace(",", "."));
-      if (Number.isFinite(parsed)) {
-        commitValue(parsed);
-      } else {
-        setText(formatDisplay(value, decimals));
-      }
-      setIsEditingText(false);
-      e.currentTarget.blur();
+      e.currentTarget.blur(); // Leaving the field saves it.
     } else if (e.key === "Escape") {
       e.preventDefault();
-      setText(formatDisplay(value, decimals));
-      setIsEditingText(false);
+      cancelTextRef.current = true;
       e.currentTarget.blur();
     } else if ((e.altKey && e.key === "Backspace") || (e.ctrlKey && e.key === "0")) {
       e.preventDefault();
@@ -116,8 +150,7 @@ export const DevelopSlider: React.FC<DevelopSliderProps> = ({
       e.stopPropagation();
       e.preventDefault();
       const dir = e.key === "ArrowRight" || e.key === "ArrowUp" ? 1 : -1;
-      const mult = e.shiftKey ? 10 : 1;
-      commitValue(value + dir * step * mult);
+      nudge(dir, e.shiftKey);
     } else if (e.key === "Delete" || (e.altKey && e.key === "Backspace")) {
       // Page 7: Keyboard reset of ONLY this control
       e.stopPropagation();
@@ -179,11 +212,12 @@ export const DevelopSlider: React.FC<DevelopSliderProps> = ({
             }}
             onChange={(e) => setText(e.target.value)}
             onBlur={() => {
-              const parsed = Number(text.replace(",", "."));
-              if (Number.isFinite(parsed) && Math.abs(parsed - value) > 1e-6) {
+              const parsed = cancelTextRef.current ? null : parseText();
+              cancelTextRef.current = false;
+              if (parsed !== null && formatDisplay(parsed, decimals) !== formatDisplay(value, decimals)) {
                 commitValue(parsed);
               } else {
-                setText(formatDisplay(value, decimals));
+                keyboardCommit.flush();
               }
               setIsEditingText(false);
             }}
@@ -212,21 +246,12 @@ export const DevelopSlider: React.FC<DevelopSliderProps> = ({
         aria-valuenow={value}
         aria-valuetext={ariaValueText}
         onDoubleClick={handleReset}
-        onPointerDown={() => setIsDragging(true)}
+        onPointerDown={startDrag}
         onChange={(e) => {
-          const next = clampAndRound(Number(e.target.value));
-          onPreviewChange(next);
-          if (!isDragging) {
-            onCommitChange(next);
-          }
+          preview(Number(e.target.value));
+          if (!draggingRef.current) keyboardCommit.schedule();
         }}
-        onPointerUp={(e) => {
-          if (isDragging) {
-            setIsDragging(false);
-            const next = clampAndRound(Number(e.currentTarget.value));
-            onCommitChange(next);
-          }
-        }}
+        onBlur={keyboardCommit.flush}
         onKeyDown={handleRangeKeyDown}
       />
     </div>

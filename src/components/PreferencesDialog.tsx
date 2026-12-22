@@ -56,8 +56,10 @@ export const PreferencesDialog: React.FC<PreferencesDialogProps> = ({
     setDiagPreview(dg);
   };
 
+  const reportError = (err: unknown) => setNotice(`No se pudo completar la acción: ${String(err)}`);
+
   useEffect(() => {
-    void loadInfo();
+    loadInfo().catch(reportError);
   }, []);
 
   const handleToggleGpu = async () => {
@@ -72,18 +74,24 @@ export const PreferencesDialog: React.FC<PreferencesDialogProps> = ({
           ? `Aceleración GPU activa (${updated.backend_name}).`
           : "Modo CPU de referencia activo (RNF06). Tus cambios se mantienen intactos."
       );
+    } catch (err) {
+      reportError(err);
     } finally {
       setBusy(false);
     }
   };
 
   const handleRefreshMonitor = async () => {
-    const mon = await backend.refreshMonitorProfile();
-    if (status) {
-      const updated = { ...status, monitor: mon };
-      setStatus(updated);
-      onEngineUpdated(updated);
-      setNotice(`Perfil de monitor actualizado: ${mon.profile_name}`);
+    try {
+      const mon = await backend.refreshMonitorProfile();
+      if (status) {
+        const updated = { ...status, monitor: mon };
+        setStatus(updated);
+        onEngineUpdated(updated);
+        setNotice(`Perfil de monitor actualizado: ${mon.profile_name}`);
+      }
+    } catch (err) {
+      reportError(err);
     }
   };
 
@@ -96,16 +104,22 @@ export const PreferencesDialog: React.FC<PreferencesDialogProps> = ({
       setNotice(
         "Caché de vistas eliminada de forma segura. Favoritas, recetas, historial y archivos originales permanecen intactos (RNF02)."
       );
+    } catch (err) {
+      reportError(err);
     } finally {
       setBusy(false);
     }
   };
 
   const handleExportDiag = async () => {
-    const dest = await backend.pickDiagnosticsSaveFile();
-    if (!dest) return;
-    await backend.exportDiagnosticsFile(dest);
-    setNotice("Informe de diagnóstico local exportado sin rutas personales, fotos ni GPS (RNF12).");
+    try {
+      const dest = await backend.pickDiagnosticsSaveFile();
+      if (!dest) return;
+      await backend.exportDiagnosticsFile(dest);
+      setNotice("Informe de diagnóstico local exportado sin rutas personales, fotos ni GPS (RNF12).");
+    } catch (err) {
+      reportError(err);
+    }
   };
 
   return (

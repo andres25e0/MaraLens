@@ -15,6 +15,7 @@ import { RightPanel } from "./components/RightPanel";
 import { TopBar } from "./components/TopBar";
 import { ViewportCanvas } from "./components/ViewportCanvas";
 import {
+  MAX_MASKS,
   createDefaultFilter,
   createDefaultMaskAdjustments,
   createDefaultRecipe,
@@ -25,18 +26,28 @@ import {
   type BrushStroke,
   type DecodedRenderFrame,
   type DetectedLayer,
+  type DetectedMaskResponse,
   type DevelopToolTab,
   type FolderSummary,
   type ImportReport,
+  type MaskKind,
   type MaskLayer,
   type PhotoFilter,
   type PhotoRecord,
   type PresetRecord,
   type Recipe,
   type RevisionRecord,
+  type RevisionSummary,
   type SaveState,
   type ThumbnailQueueStatus,
 } from "./types/maralens";
+import {
+  createPhotoGeometryMapper,
+  orientedPhotoDims,
+  rotateGeometry90,
+  uncroppedGeometry,
+} from "./utils/geometry";
+import { useEvent } from "./utils/hooks";
 
 interface ToastItem {
   id: number;
@@ -44,13 +55,52 @@ interface ToastItem {
   tone: "info" | "warn" | "error";
 }
 
-interface QueuedRenderJob {
+/** The recipe on screen and the photo it belongs to, so an edit can never land on another photo. */
+interface EditSession {
+  photoId: string | null;
+  recipe: Recipe;
+  /** True while a control is being dragged: rendered small and fast, and not saved yet. */
+  interactive: boolean;
+}
+
+interface RenderJob {
   photoId: string;
   recipe: Recipe;
   reduced: boolean;
-  alsoOriginal: boolean;
+  maxLongEdge: number | null;
+  useMonitorIcc: boolean;
   overlayMaskId: string | null;
+  compare: boolean;
 }
+
+const PREVIEW_LONG_EDGE = 1600;
+const DRAG_LONG_EDGE = 960;
+const MAX_CONCURRENT_THUMBS = 3;
+
+const makeMaskId = () =>
+  `mask_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+const makeMask = (name: string, kind: MaskKind): MaskLayer => ({
+  id: makeMaskId(),
+  name,
+  enabled: true,
+  inverted: false,
+  opacity: 1.0,
+  photo_space: true,
+  kind,
+  adjustments: createDefaultMaskAdjustments(),
+});
+
+const makeLayerMask = (layer: DetectedLayer): MaskLayer =>
+  makeMask(layer.label, {
+    type: "auto_layer",
+    category: layer.category,
+    confidence: layer.confidence,
+    refine_strokes: [],
+    mask_width: layer.width,
+    mask_height: layer.height,
+    mask_alpha: layer.alpha,
+  });
 
 export const App: React.FC = () => {
   const [activeModule, setActiveModule] = useState<ActiveModule>("develop");
@@ -63,8 +113,13 @@ export const App: React.FC = () => {
   const [activePhotoId, setActivePhotoId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
 
-  const [recipe, setRecipe] = useState<Recipe>(() => createDefaultRecipe(false));
-  const [history, setHistory] = useState<RevisionRecord[]>([]);
+  const [session, setSession] = useState<EditSession>(() => ({
+    photoId: null,
+    recipe: createDefaultRecipe(false),
+    interactive: false,
+  }));
+  const recipe = session.recipe;
+  const [history, setHistory] = useState<RevisionSummary[]>([]);
   const [presets, setPresets] = useState<PresetRecord[]>([]);
   const [saveState, setSaveState] = useState<SaveState>("saved");
 
@@ -72,6 +127,8 @@ export const App: React.FC = () => {
   const [frame, setFrame] = useState<DecodedRenderFrame | null>(null);
   const [originalFrame, setOriginalFrame] = useState<DecodedRenderFrame | null>(null);
   const [isRendering, setIsRendering] = useState(false);
+  const [renderTick, setRenderTick] = useState(0);
+  const [reloadTick, setReloadTick] = useState(0);
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
   const [thumbQueue, setThumbQueue] = useState<ThumbnailQueueStatus>({
     running: false,
@@ -83,19 +140,21 @@ export const App: React.FC = () => {
 
   // Viewport & tools state
   const [zoomMode, setZoomMode] = useState<"fit" | "100" | "custom">("fit");
+  /** 1.0 = one pixel of the original photo per physical pixel of the monitor. */
   const [zoomScale, setZoomScale] = useState<number>(1.0);
+  const [viewScale, setViewScale] = useState<number>(1.0);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [beforeAfterMode, setBeforeAfterMode] = useState<"off" | "hold" | "split">("off");
   const [showClippingOverlay, setShowClippingOverlay] = useState(false);
   const [eyedropperActive, setEyedropperActive] = useState(false);
-  const [cropModeActive, setCropModeActive] = useState(false);
+  const [cropFrameVisible, setCropFrameVisible] = useState(true);
+  const cropModeActive = activeToolTab === "crop" && cropFrameVisible;
   const [useMonitorIcc, setUseMonitorIcc] = useState(true);
   const [panels, setPanels] = useState({ left: true, right: true, bottom: true });
 
   // Mask Studio & Local AI Layer Discovery state
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
   const [showMaskOverlay, setShowMaskOverlay] = useState(true);
-  const [detectingMask, setDetectingMask] = useState(false);
   const [detectingStatus, setDetectingStatus] = useState<string | null>(null);
   const [detectedLayers, setDetectedLayers] = useState<DetectedLayer[]>([]);
   const [aiStatus, setAiStatus] = useState<AiEngineStatus | null>(null);
@@ -120,18 +179,11 @@ export const App: React.FC = () => {
   const [isDragOver, setIsDragOver] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  // Focus restoration, throttled thumbnail loader, & single-flight render coalescing refs!
   const lastFocusTriggerRef = useRef<HTMLElement | null>(null);
-  const renderSeqRef = useRef<number>(0);
-  const renderInFlightRef = useRef<boolean>(false);
-  const queuedRenderRef = useRef<QueuedRenderJob | null>(null);
-  const pendingThumbsRef = useRef<Set<string>>(new Set());
-  const thumbFetchQueueRef = useRef<string[]>([]);
-  const activeThumbFetchesRef = useRef<number>(0);
-  const thumbUrlsRef = useRef<Record<string, string>>({});
-  thumbUrlsRef.current = thumbUrls;
   const activePhotoIdRef = useRef<string | null>(null);
   activePhotoIdRef.current = activePhotoId;
+  const filterRef = useRef(filter);
+  filterRef.current = filter;
 
   const pushToast = useCallback((message: string, tone: ToastItem["tone"] = "info") => {
     const id = Date.now() + Math.random();
@@ -153,460 +205,565 @@ export const App: React.FC = () => {
     () => photos.find((p) => p.id === activePhotoId) ?? null,
     [photos, activePhotoId]
   );
+  const activeAvailable = activePhoto !== null && !activePhoto.is_missing;
 
   const activeMask = useMemo(
     () => recipe.masks.find((m) => m.id === activeMaskId) ?? null,
     [recipe.masks, activeMaskId]
   );
 
-  const currentOverlayMaskId =
-    activeToolTab === "masks" && showMaskOverlay ? activeMaskId : null;
+  // Undo, presets and other photos can take the selected mask away.
+  useEffect(() => {
+    if (!activeMask) setActiveMaskId(recipe.masks[0]?.id ?? null);
+  }, [activeMask, recipe.masks]);
 
-  // Bounded concurrency thumbnail loader (max 3 simultaneous IPC calls — eliminates UI/RAM storm!)
+  // ---- Edit session ----
+
+  const sessionRef = useRef(session);
+  const applySession = useCallback((next: EditSession) => {
+    sessionRef.current = next;
+    setSession(next);
+  }, []);
+
+  /** Photo being edited, or null while another one is still loading. */
+  const editablePhotoId = useCallback((): string | null => {
+    const { photoId } = sessionRef.current;
+    return photoId !== null && photoId === activePhotoIdRef.current ? photoId : null;
+  }, []);
+
+  // ---- Thumbnails (bounded concurrency, only for photos that reach the screen) ----
+
+  const thumbsRef = useRef({
+    urls: {} as Record<string, string>,
+    requested: new Set<string>(),
+    queue: [] as string[],
+    inFlight: new Set<string>(),
+    /** Changed again while loading: the result on its way is already old. */
+    outdated: new Set<string>(),
+    publishing: false,
+    refreshTimers: new Map<string, number>(),
+  });
+
+  const publishThumbs = useCallback(() => {
+    const t = thumbsRef.current;
+    if (t.publishing) return;
+    t.publishing = true;
+    // Many thumbnails arrive together: render them once per frame, not one by one.
+    window.requestAnimationFrame(() => {
+      t.publishing = false;
+      setThumbUrls({ ...t.urls });
+    });
+  }, []);
+
   const pumpThumbQueue = useCallback(() => {
-    const MAX_CONCURRENT_THUMBS = 3;
-    while (activeThumbFetchesRef.current < MAX_CONCURRENT_THUMBS && thumbFetchQueueRef.current.length > 0) {
-      const photoId = thumbFetchQueueRef.current.shift()!;
-      if (pendingThumbsRef.current.has(photoId)) continue;
-      pendingThumbsRef.current.add(photoId);
-      activeThumbFetchesRef.current += 1;
+    const t = thumbsRef.current;
+    while (t.inFlight.size < MAX_CONCURRENT_THUMBS && t.queue.length > 0) {
+      const photoId = t.queue.pop()!;
+      t.inFlight.add(photoId);
       void backend
         .getThumbnailBlobUrl(photoId)
         .then((url) => {
-          setThumbUrls((prev) => {
-            const old = prev[photoId];
-            if (old) URL.revokeObjectURL(old);
-            return { ...prev, [photoId]: url };
-          });
+          const old = t.urls[photoId];
+          t.urls[photoId] = url;
+          publishThumbs();
+          // The old image stays on screen until the new one is painted.
+          if (old) window.setTimeout(() => URL.revokeObjectURL(old), 2000);
         })
         .catch(() => {
-          // Missing original or pending generation
+          // Missing original or unreadable file: the card already says so.
         })
         .finally(() => {
-          pendingThumbsRef.current.delete(photoId);
-          activeThumbFetchesRef.current -= 1;
+          t.inFlight.delete(photoId);
+          if (t.outdated.delete(photoId)) t.queue.push(photoId);
           pumpThumbQueue();
         });
     }
-  }, []);
+  }, [publishThumbs]);
 
-  const loadThumbnail = useCallback(
-    (photoId: string, force = false) => {
+  const requestThumbs = useCallback(
+    (photoIds: string[], force = false) => {
       if (!isTauriEnvironment()) return;
-      if (!force && (thumbUrlsRef.current[photoId] || pendingThumbsRef.current.has(photoId))) return;
-      if (!thumbFetchQueueRef.current.includes(photoId)) {
-        thumbFetchQueueRef.current.push(photoId);
+      const t = thumbsRef.current;
+      // The queue is served from its end: newest request first, each one in reading order.
+      for (const id of [...photoIds].reverse()) {
+        t.requested.add(id);
+        if (!force && t.urls[id]) continue;
+        if (t.inFlight.has(id)) {
+          if (force) t.outdated.add(id);
+          continue;
+        }
+        const queuedAt = t.queue.indexOf(id);
+        if (queuedAt !== -1) t.queue.splice(queuedAt, 1);
+        t.queue.push(id);
       }
       pumpThumbQueue();
     },
     [pumpThumbQueue]
   );
 
-  const refreshCatalog = useCallback(
-    async (nextFilter: PhotoFilter = filter) => {
-      if (!isTauriEnvironment()) return;
-      try {
-        const [list, total, flds, prs, qst] = await Promise.all([
-          backend.listPhotos(nextFilter),
-          backend.getTotalPhotoCount(),
-          backend.listFolders(),
-          backend.listPresets(),
-          backend.getThumbnailQueueStatus(),
-        ]);
-        setPhotos(list);
-        setTotalPhotoCount(total);
-        setFolders(flds);
-        setPresets(prs);
-        setThumbQueue(qst);
+  const handleThumbsVisible = useCallback((ids: string[]) => requestThumbs(ids), [requestThumbs]);
 
-        if (list.length > 0) {
-          setActivePhotoId((prev) =>
-            prev && list.some((p) => p.id === prev) ? prev : list[0].id
-          );
-          setSelectedIds((prev) => {
-            const valid = prev.filter((id) => list.some((p) => p.id === id));
-            return valid.length > 0 ? valid : [list[0].id];
-          });
-        } else {
-          setActivePhotoId(null);
-          setSelectedIds([]);
-          setFrame(null);
-        }
-
-        for (const p of list.slice(0, 60)) {
-          if (!p.is_missing && !thumbUrlsRef.current[p.id]) {
-            loadThumbnail(p.id);
-          }
-        }
-      } catch (err) {
-        pushToast(`Error al leer el catálogo: ${String(err)}`, "error");
-      }
+  /** Refreshes the thumbnail of an edited photo once the user pauses. */
+  const scheduleThumbRefresh = useCallback(
+    (photoId: string) => {
+      const { refreshTimers } = thumbsRef.current;
+      window.clearTimeout(refreshTimers.get(photoId));
+      refreshTimers.set(
+        photoId,
+        window.setTimeout(() => {
+          refreshTimers.delete(photoId);
+          requestThumbs([photoId], true);
+        }, 700)
+      );
     },
-    [filter, loadThumbnail, pushToast]
+    [requestThumbs]
   );
 
+  const refreshLoadedThumbs = useCallback(
+    (photoIds: string[]) =>
+      requestThumbs(photoIds.filter((id) => thumbsRef.current.requested.has(id)), true),
+    [requestThumbs]
+  );
+
+  // ---- Catalog ----
+
+  const catalogSeqRef = useRef(0);
+  /** Returns the new list, or null if a newer refresh replaced this one. */
+  const refreshCatalog = useCallback(async (): Promise<PhotoRecord[] | null> => {
+    if (!isTauriEnvironment()) return null;
+    const seq = ++catalogSeqRef.current;
+    try {
+      const [list, total, flds, prs, qst] = await Promise.all([
+        backend.listPhotos(filterRef.current),
+        backend.getTotalPhotoCount(),
+        backend.listFolders(),
+        backend.listPresets(),
+        backend.getThumbnailQueueStatus(),
+      ]);
+      if (seq !== catalogSeqRef.current) return null;
+      const ids = new Set(list.map((p) => p.id));
+      setPhotos(list);
+      setTotalPhotoCount(total);
+      setFolders(flds);
+      setPresets(prs);
+      setThumbQueue(qst);
+      setActivePhotoId((prev) => (prev && ids.has(prev) ? prev : list[0]?.id ?? null));
+      setSelectedIds((prev) => {
+        const valid = prev.filter((id) => ids.has(id));
+        return valid.length > 0 ? valid : list.slice(0, 1).map((p) => p.id);
+      });
+      return list;
+    } catch (err) {
+      pushToast(`Error al leer el catálogo: ${String(err)}`, "error");
+      return null;
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    void refreshCatalog();
+  }, [filter, refreshCatalog]);
+
   useEffect(() => {
     if (!isTauriEnvironment()) return;
-    void refreshCatalog(filter);
     void backend.getAiEngineStatus().then(setAiStatus).catch(() => {});
 
-    const unlisteners: Array<() => void> = [];
-    void backend.onThumbnailReady((photoId) => {
-      loadThumbnail(photoId, true);
-    }).then((u) => unlisteners.push(u));
-
-    void backend.onThumbnailQueueStatus((status) => {
-      setThumbQueue(status);
-    }).then((u) => unlisteners.push(u));
-
-    void backend.onFileDrop((paths) => {
-      setIsDragOver(false);
-      setDroppedPaths(paths);
-      setShowImport(true);
-    }).then((u) => unlisteners.push(u));
-
+    const listeners = [
+      backend.onThumbnailReady((photoId) => {
+        if (thumbsRef.current.requested.has(photoId)) requestThumbs([photoId], true);
+      }),
+      backend.onThumbnailQueueStatus(setThumbQueue),
+      backend.onFileDrop((paths) => {
+        setIsDragOver(false);
+        setDroppedPaths(paths);
+        setShowImport(true);
+      }),
+    ];
     return () => {
-      for (const u of unlisteners) u();
+      for (const listener of listeners) void listener.then((unlisten) => unlisten());
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    void refreshCatalog(filter);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filter]);
+  }, [requestThumbs]);
 
   useEffect(() => {
     if (!isTauriEnvironment()) return;
-    let lastScreenX = window.screenX;
-    let lastDpr = window.devicePixelRatio;
+    let last = [window.screenX, window.screenY, window.devicePixelRatio];
     const timer = window.setInterval(() => {
-      if (Math.abs(window.screenX - lastScreenX) > 200 || window.devicePixelRatio !== lastDpr) {
-        lastScreenX = window.screenX;
-        lastDpr = window.devicePixelRatio;
-        void backend.refreshMonitorProfile().catch(() => {});
-      }
+      const now = [window.screenX, window.screenY, window.devicePixelRatio];
+      const moved = Math.abs(now[0] - last[0]) > 200 || Math.abs(now[1] - last[1]) > 200;
+      if (!moved && now[2] === last[2]) return;
+      last = now;
+      void backend
+        .refreshMonitorProfile()
+        .then(() => setRenderTick((t) => t + 1))
+        .catch(() => {});
     }, 1500);
     return () => window.clearInterval(timer);
   }, []);
 
-  // Single-Flight Render Coalescing Engine: keeps AT MOST 1 render in flight and immediately
-  // coalesces rapid slider drags into the latest recipe -> ultra-smooth 60 FPS interaction!
-  const zoomModeRef = useRef(zoomMode);
-  zoomModeRef.current = zoomMode;
-  const zoomScaleRef = useRef(zoomScale);
-  zoomScaleRef.current = zoomScale;
-  const useMonitorIccRef = useRef(useMonitorIcc);
-  useMonitorIccRef.current = useMonitorIcc;
+  // ---- Rendering: at most one render in flight, always followed by the latest state ----
 
-  const pumpRenderQueue = useCallback(async () => {
-    if (!isTauriEnvironment() || renderInFlightRef.current) return;
-    const job = queuedRenderRef.current;
-    if (!job) return;
-    queuedRenderRef.current = null;
-    renderInFlightRef.current = true;
-    const seq = ++renderSeqRef.current;
-    setIsRendering(true);
+  const renderInFlightRef = useRef(false);
+  const queuedRenderRef = useRef<RenderJob | null>(null);
+  const renderSeqRef = useRef(0);
+  const originalSourceRef = useRef<{ key: string; maxLongEdge: number | null } | null>(null);
 
-    const isFullDetail =
-      !job.reduced && (zoomModeRef.current === "100" || zoomScaleRef.current >= 0.85);
-    // 960px during active drag (~2-4 ms on RTX 2050!) -> crisp 1600px on release (or full 1:1 at 100%)
-    const maxLongEdge = job.reduced ? 960 : isFullDetail ? null : 1600;
-
-    try {
-      const rendered = await backend.renderPhotoBinary({
+  const runRenderJob = useCallback(
+    async (job: RenderJob) => {
+      const isCurrent = () => activePhotoIdRef.current === job.photoId;
+      if (!isCurrent()) return;
+      const params = {
         photoId: job.photoId,
         recipe: job.recipe,
-        requestSeq: seq,
-        maxLongEdge,
-        isReducedView: maxLongEdge !== null,
-        showOriginal: false,
-        useMonitorIcc: useMonitorIccRef.current,
-        overlayMaskId: job.overlayMaskId,
-      });
+        requestSeq: ++renderSeqRef.current,
+        maxLongEdge: job.maxLongEdge,
+        isReducedView: job.reduced,
+        useMonitorIcc: job.useMonitorIcc,
+      };
+      try {
+        const rendered = await backend.renderPhotoBinary({
+          ...params,
+          showOriginal: false,
+          overlayMaskId: job.overlayMaskId,
+        });
+        if (isCurrent()) setFrame(rendered);
 
-      if (seq === renderSeqRef.current && activePhotoIdRef.current === rendered.header.photo_id) {
-        setFrame(rendered);
-      }
-
-      if (job.alsoOriginal) {
-        const orig = await backend.renderPhotoBinary({
-          photoId: job.photoId,
-          recipe: job.recipe,
-          requestSeq: seq,
-          maxLongEdge,
-          isReducedView: maxLongEdge !== null,
+        if (!job.compare || !isCurrent()) return;
+        // The original only depends on the framing: no need to redo it when moving a slider.
+        const key = JSON.stringify([job.photoId, job.recipe.geometry, job.useMonitorIcc]);
+        const done = originalSourceRef.current;
+        if (done?.key === key && (job.reduced || done.maxLongEdge === job.maxLongEdge)) return;
+        const original = await backend.renderPhotoBinary({
+          ...params,
           showOriginal: true,
-          useMonitorIcc: useMonitorIccRef.current,
           overlayMaskId: null,
         });
-        if (seq === renderSeqRef.current && activePhotoIdRef.current === orig.header.photo_id) {
-          setOriginalFrame(orig);
+        if (isCurrent()) {
+          originalSourceRef.current = { key, maxLongEdge: job.maxLongEdge };
+          setOriginalFrame(original);
         }
+      } catch (err) {
+        if (isCurrent()) pushToast(`Error al revelar fotografía: ${String(err)}`, "error");
       }
-    } catch (err) {
-      if (seq === renderSeqRef.current) {
-        pushToast(`Error al revelar fotografía: ${String(err)}`, "error");
-      }
-    } finally {
-      renderInFlightRef.current = false;
-      if (queuedRenderRef.current) {
-        void pumpRenderQueue();
-      } else {
-        setIsRendering(false);
-      }
-    }
-  }, [pushToast]);
-
-  const requestRender = useCallback(
-    (
-      photoId: string,
-      targetRecipe: Recipe,
-      opts: { reduced: boolean; alsoOriginal?: boolean; overlayMaskId?: string | null }
-    ) => {
-      const overlay =
-        opts.overlayMaskId !== undefined ? opts.overlayMaskId : currentOverlayMaskId;
-      queuedRenderRef.current = {
-        photoId,
-        recipe: targetRecipe,
-        reduced: opts.reduced,
-        alsoOriginal: Boolean(opts.alsoOriginal),
-        overlayMaskId: overlay,
-      };
-      void pumpRenderQueue();
     },
-    [currentOverlayMaskId, pumpRenderQueue]
+    [pushToast]
   );
 
-  // Load recipe + history + single fast render when active photo changes (lazy original!)
-  useEffect(() => {
-    if (!activePhoto || activePhoto.is_missing || !isTauriEnvironment()) {
-      setFrame(null);
-      setOriginalFrame(null);
-      setHistory([]);
-      setActiveMaskId(null);
-      return;
+  const pumpRenderQueue = useCallback(async () => {
+    if (renderInFlightRef.current) return;
+    renderInFlightRef.current = true;
+    // Most renders take a few milliseconds: announce only the ones the user can notice.
+    const notice = window.setTimeout(() => setIsRendering(true), 200);
+    while (queuedRenderRef.current) {
+      const job = queuedRenderRef.current;
+      queuedRenderRef.current = null;
+      await runRenderJob(job);
     }
-    let cancelled = false;
+    window.clearTimeout(notice);
+    setIsRendering(false);
+    renderInFlightRef.current = false;
+  }, [runRenderJob]);
+
+  const overlayMaskId =
+    activeToolTab === "masks" && showMaskOverlay ? activeMask?.id ?? null : null;
+
+  // Full resolution is only decoded when the zoom shows more detail than the preview has.
+  const wantsFullRes = useMemo(() => {
+    if (!activePhoto || zoomMode === "fit") return false;
+    const geometry = cropModeActive ? uncroppedGeometry(recipe.geometry) : recipe.geometry;
+    const [w, h] = orientedPhotoDims(activePhoto);
+    const view = createPhotoGeometryMapper(w, h, geometry);
+    const longEdge = Math.max(view.outW, view.outH);
+    const scale = zoomMode === "100" ? 1 : zoomScale;
+    return longEdge > PREVIEW_LONG_EDGE && longEdge * scale > PREVIEW_LONG_EDGE;
+  }, [activePhoto, cropModeActive, recipe.geometry, zoomMode, zoomScale]);
+
+  const comparing = beforeAfterMode !== "off";
+
+  useEffect(() => {
+    if (session.photoId === null || !isTauriEnvironment()) return;
+    const { recipe: edited, interactive } = session;
+    queuedRenderRef.current = {
+      photoId: session.photoId,
+      // While framing, the whole photo is visible and the crop is only drawn on top.
+      recipe: cropModeActive
+        ? { ...edited, geometry: uncroppedGeometry(edited.geometry) }
+        : edited,
+      reduced: interactive,
+      maxLongEdge: interactive
+        ? wantsFullRes
+          ? PREVIEW_LONG_EDGE
+          : DRAG_LONG_EDGE
+        : wantsFullRes
+          ? null
+          : PREVIEW_LONG_EDGE,
+      useMonitorIcc,
+      overlayMaskId,
+      compare: comparing,
+    };
+    void pumpRenderQueue();
+  }, [
+    session,
+    cropModeActive,
+    wantsFullRes,
+    useMonitorIcc,
+    overlayMaskId,
+    comparing,
+    renderTick,
+    pumpRenderQueue,
+  ]);
+
+  // ---- Saving ----
+
+  const savesRef = useRef({ pending: 0, failed: false });
+  const trackSave = useCallback(
+    async (save: () => Promise<void>, errorPrefix = "") => {
+      const saves = savesRef.current;
+      saves.pending += 1;
+      setSaveState("saving");
+      try {
+        await save();
+      } catch (err) {
+        saves.failed = true;
+        pushToast(`${errorPrefix}${String(err)}`, "error");
+      } finally {
+        saves.pending -= 1;
+        if (saves.pending === 0) {
+          setSaveState(saves.failed ? "error" : "saved");
+          saves.failed = false;
+        }
+      }
+    },
+    [pushToast]
+  );
+
+  const historySeqRef = useRef(0);
+  /** Brings history, badges and thumbnail up to date after the active revision changed. */
+  const syncRevision = useCallback(
+    async (photoId: string) => {
+      scheduleThumbRefresh(photoId);
+      const seq = ++historySeqRef.current;
+      const [hist, record] = await Promise.all([
+        backend.getPhotoHistory(photoId),
+        backend.getPhoto(photoId),
+      ]);
+      setPhotos((prev) => prev.map((p) => (p.id === photoId ? record : p)));
+      if (seq === historySeqRef.current && sessionRef.current.photoId === photoId) {
+        setHistory(hist);
+      }
+    },
+    [scheduleThumbRefresh]
+  );
+
+  /** Fast preview while a control moves; nothing is written to the catalog. */
+  const handlePreviewRecipe = useCallback(
+    (next: Recipe) => {
+      const photoId = editablePhotoId();
+      if (photoId) applySession({ photoId, recipe: next, interactive: true });
+    },
+    [applySession, editablePhotoId]
+  );
+
+  /** Confirmed edit: one history step plus a crisp render. */
+  const handleCommitRecipe = useCallback(
+    async (next: Recipe, label: string) => {
+      const photoId = editablePhotoId();
+      if (!photoId) return;
+      applySession({ photoId, recipe: next, interactive: false });
+      await trackSave(async () => {
+        await backend.commitRecipe(photoId, next, label);
+        await syncRevision(photoId);
+      }, "Error al guardar cambios: ");
+    },
+    [applySession, editablePhotoId, syncRevision, trackSave]
+  );
+
+  /** Applies a change computed in the background, unless the user moved on to another photo. */
+  const commitFor = async (
+    photoId: string,
+    label: string,
+    update: (current: Recipe) => Recipe
+  ): Promise<boolean> => {
+    if (editablePhotoId() !== photoId) {
+      pushToast("Cambiaste de fotografía: el resultado se ha descartado.", "warn");
+      return false;
+    }
+    await handleCommitRecipe(update(sessionRef.current.recipe), label);
+    return true;
+  };
+
+  const reloadActiveRecipe = async () => {
+    const photoId = editablePhotoId();
+    if (!photoId) return;
+    const current = await backend.getPhotoRecipe(photoId);
+    if (editablePhotoId() !== photoId) return;
+    applySession({ photoId, recipe: current, interactive: false });
+    await syncRevision(photoId);
+  };
+
+  // Load recipe + history when the active photo changes
+  const photosRef = useRef(photos);
+  photosRef.current = photos;
+  useEffect(() => {
+    // Until the new recipe arrives nothing can be edited, saved or rendered.
+    applySession({ ...sessionRef.current, photoId: null, interactive: false });
+    originalSourceRef.current = null;
+    setOriginalFrame(null);
+    setHistory([]);
+    setDetectedLayers([]);
     setZoomMode("fit");
     setPan({ x: 0, y: 0 });
     setBeforeAfterMode("off");
-    setOriginalFrame(null);
     setEyedropperActive(false);
     setObjectPickActive(false);
-    setDetectedLayers([]);
+    if (!activePhotoId || !activeAvailable || !isTauriEnvironment()) {
+      setFrame(null);
+      return;
+    }
 
+    let cancelled = false;
     void (async () => {
       try {
         const [rec, hist] = await Promise.all([
-          backend.getPhotoRecipe(activePhoto.id),
-          backend.getPhotoHistory(activePhoto.id),
+          backend.getPhotoRecipe(activePhotoId),
+          backend.getPhotoHistory(activePhotoId),
         ]);
         if (cancelled) return;
-        setRecipe(rec);
+        applySession({ photoId: activePhotoId, recipe: rec, interactive: false });
         setHistory(hist);
         setActiveMaskId(rec.masks[0]?.id ?? null);
-        requestRender(activePhoto.id, rec, {
-          reduced: false,
-          alsoOriginal: false,
-          overlayMaskId: null,
-        });
 
         // Pre-warm lightweight 1600px previews of immediate filmstrip neighbors in background!
-        const idx = photos.findIndex((p) => p.id === activePhoto.id);
-        if (idx >= 0) {
-          const neighbors = [photos[idx + 1], photos[idx - 1], photos[idx + 2]]
-            .filter((p): p is PhotoRecord => Boolean(p && !p.is_missing))
-            .map((p) => p.id);
-          if (neighbors.length > 0) {
-            void backend.preloadPhotoPreviews(neighbors).catch(() => {});
-          }
+        const list = photosRef.current;
+        const idx = list.findIndex((p) => p.id === activePhotoId);
+        const neighbors = [list[idx + 1], list[idx - 1], list[idx + 2]]
+          .filter((p) => p && !p.is_missing)
+          .map((p) => p.id);
+        if (idx >= 0 && neighbors.length > 0) {
+          void backend.preloadPhotoPreviews(neighbors).catch(() => {});
         }
       } catch (err) {
         if (!cancelled) pushToast(String(err), "error");
       }
     })();
-
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activePhoto?.id, activePhoto?.is_missing]);
+  }, [activePhotoId, activeAvailable, reloadTick, applySession, pushToast]);
 
-  // Re-render when switching zoom mode, Monitor ICC, or Mask Overlay visibility
-  useEffect(() => {
-    if (!activePhoto || activePhoto.is_missing) return;
-    requestRender(activePhoto.id, recipe, {
-      reduced: false,
-      alsoOriginal: beforeAfterMode !== "off",
-      overlayMaskId: currentOverlayMaskId,
-    });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [zoomMode, useMonitorIcc, currentOverlayMaskId]);
+  const showFit = () => {
+    setZoomMode("fit");
+    setPan({ x: 0, y: 0 });
+  };
+
+  const show100 = () => {
+    setZoomMode("100");
+    setZoomScale(1.0);
+    setPan({ x: 0, y: 0 });
+  };
 
   const handleSelectToolTab = (tab: DevelopToolTab) => {
     setActiveToolTab(tab);
-    setCropModeActive(tab === "crop");
+    if (tab === "crop") {
+      setCropFrameVisible(true);
+      showFit();
+    }
     if (tab !== "masks") {
       setObjectPickActive(false);
       setBrushConfig((c) => ({ ...c, active: false }));
     }
   };
 
-  // Ultra-fast coalesced preview while dragging slider (zero SQLite churn!)
-  const handlePreviewRecipe = useCallback(
-    (next: Recipe) => {
-      setRecipe(next);
-      if (activePhoto && !activePhoto.is_missing) {
-        requestRender(activePhoto.id, next, { reduced: true });
-      }
-    },
-    [activePhoto, requestRender]
-  );
-
-  // Confirmed edit on slider release / button click (1 atomic SQLite step + crisp render!)
-  const handleCommitRecipe = useCallback(
-    async (next: Recipe, label: string) => {
-      if (!activePhoto) return;
-      setRecipe(next);
-      requestRender(activePhoto.id, next, {
-        reduced: false,
-        alsoOriginal: beforeAfterMode !== "off",
-      });
-      setSaveState("saving");
-      try {
-        await backend.commitRecipe(activePhoto.id, next, label);
-        const hist = await backend.getPhotoHistory(activePhoto.id);
-        setHistory(hist);
-        setSaveState("saved");
-        if (!activePhoto.is_edited) {
-          setPhotos((prev) =>
-            prev.map((p) => (p.id === activePhoto.id ? { ...p, is_edited: true } : p))
-          );
-        }
-      } catch (err) {
-        setSaveState("error");
-        pushToast(`Error al guardar cambios: ${String(err)}`, "error");
-      }
-    },
-    [activePhoto, beforeAfterMode, pushToast, requestRender]
-  );
+  const toggleToolTab = (tab: "masks" | "crop") =>
+    handleSelectToolTab(activeToolTab === tab ? "edit" : tab);
 
   // ---- Auto Tone & Automatic Mask Detection (100% Local!) ----
 
   const handleAutoTone = async () => {
-    if (!activePhoto) return;
+    const photoId = editablePhotoId();
+    if (!photoId) return;
     try {
-      const light = await backend.computeAutoTone(activePhoto.id, recipe.geometry);
-      const next: Recipe = { ...recipe, light };
-      await handleCommitRecipe(next, "Ajuste automático de luz");
-      pushToast("Equilibrio automático de luz aplicado.");
+      const light = await backend.computeAutoTone(photoId, sessionRef.current.recipe.geometry);
+      const applied = await commitFor(photoId, "Ajuste automático de luz", (r) => ({ ...r, light }));
+      if (applied) pushToast("Equilibrio automático de luz aplicado.");
     } catch (err) {
       pushToast(String(err), "error");
     }
   };
 
-  const makeMaskId = () => `mask_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const addMasks = async (
+    photoId: string,
+    label: string,
+    build: (existing: number) => MaskLayer[]
+  ): Promise<number> => {
+    const existing = sessionRef.current.recipe.masks.length;
+    const added = build(existing).slice(0, Math.max(0, MAX_MASKS - existing));
+    if (added.length === 0) {
+      pushToast(`Esta fotografía ya tiene el máximo de ${MAX_MASKS} máscaras.`, "warn");
+      return 0;
+    }
+    if (editablePhotoId() === photoId) {
+      setActiveMaskId(added[0].id);
+      setShowMaskOverlay(true);
+      setObjectPickActive(false);
+    }
+    const applied = await commitFor(photoId, label, (r) => ({
+      ...r,
+      masks: [...r.masks, ...added],
+    }));
+    return applied ? added.length : 0;
+  };
 
-  const handleDetectAllLayers = async () => {
-    if (!activePhoto) return;
-    setDetectingMask(true);
-    setDetectingStatus("Analizando capas (DETR + SAM + MODNet)…");
+  /** Runs one local AI task at a time, with its progress message. */
+  const runDetection = async (status: string, task: (photoId: string) => Promise<void>) => {
+    const photoId = editablePhotoId();
+    if (!photoId) return;
+    setDetectingStatus(status);
     try {
-      const layers = await backend.detectAllAiLayers(activePhoto.id, 18);
-      setDetectedLayers(layers);
+      await task(photoId);
       void backend.getAiEngineStatus().then(setAiStatus).catch(() => {});
-      if (layers.length === 0) {
-        pushToast("No se detectaron capas diferenciadas; prueba «Seleccionar objeto IA» con clic o recuadro.", "warn");
-      } else {
-        pushToast(`IA local detectó ${layers.length} capas (${layers.map((l) => l.label).slice(0, 4).join(", ")}…). Haz clic en «+ Máscara» en cualquiera.`);
-      }
     } catch (err) {
       pushToast(String(err), "error");
     } finally {
-      setDetectingMask(false);
       setDetectingStatus(null);
     }
   };
 
+  const handleDetectAllLayers = () =>
+    runDetection("Analizando capas (DETR + SAM + MODNet)…", async (photoId) => {
+      const layers = await backend.detectAllAiLayers(photoId, 18);
+      if (editablePhotoId() !== photoId) return;
+      setDetectedLayers(layers);
+      if (layers.length === 0) {
+        pushToast("No se detectaron capas diferenciadas; prueba «Seleccionar objeto IA» con clic o recuadro.", "warn");
+      } else {
+        const names = layers.map((l) => l.label);
+        pushToast(`IA local detectó ${layers.length} capas (${names.slice(0, 4).join(", ")}${names.length > 4 ? "…" : ""}). Haz clic en «+ Máscara» en cualquiera.`);
+      }
+    });
+
   const handleAddDetectedLayer = async (layer: DetectedLayer) => {
-    if (!activePhoto) return;
-    const newMask: MaskLayer = {
-      id: makeMaskId(),
-      name: layer.label,
-      enabled: true,
-      inverted: false,
-      opacity: 1.0,
-      photo_space: true,
-      kind: {
-        type: "auto_layer",
-        category: layer.category,
-        confidence: layer.confidence,
-        refine_strokes: [],
-        mask_width: layer.width,
-        mask_height: layer.height,
-        mask_alpha: layer.alpha,
-      },
-      adjustments: createDefaultMaskAdjustments(),
-    };
-    const next: Recipe = { ...recipe, masks: [...recipe.masks, newMask] };
-    setActiveMaskId(newMask.id);
-    setShowMaskOverlay(true);
-    setObjectPickActive(false);
-    await handleCommitRecipe(next, `Capa IA: ${layer.label}`);
+    const photoId = editablePhotoId();
+    if (photoId) await addMasks(photoId, `Capa IA: ${layer.label}`, () => [makeLayerMask(layer)]);
   };
 
   const handleAddAllDetectedLayers = async () => {
-    if (!activePhoto || detectedLayers.length === 0) return;
-    const added: MaskLayer[] = detectedLayers.slice(0, 8).map((layer) => ({
-      id: makeMaskId(),
-      name: layer.label,
-      enabled: true,
-      inverted: false,
-      opacity: 1.0,
-      photo_space: true,
-      kind: {
-        type: "auto_layer",
-        category: layer.category,
-        confidence: layer.confidence,
-        refine_strokes: [],
-        mask_width: layer.width,
-        mask_height: layer.height,
-        mask_alpha: layer.alpha,
-      },
-      adjustments: createDefaultMaskAdjustments(),
-    }));
-    const next: Recipe = { ...recipe, masks: [...recipe.masks, ...added] };
-    setActiveMaskId(added[0]?.id ?? null);
-    setShowMaskOverlay(true);
-    setObjectPickActive(false);
-    await handleCommitRecipe(next, `Añadir ${added.length} capas IA`);
-    pushToast(`Se añadieron ${added.length} capas detectadas listas para editar por separado.`);
+    const photoId = editablePhotoId();
+    if (!photoId || detectedLayers.length === 0) return;
+    const count = await addMasks(photoId, "Añadir capas IA", () => detectedLayers.map(makeLayerMask));
+    if (count > 0) pushToast(`Se añadieron ${count} capas detectadas listas para editar por separado.`);
   };
 
-  const handleCreateAutoPerson = async () => {
-    if (!activePhoto) return;
-    setDetectingMask(true);
-    setDetectingStatus("Detectando persona (IA)…");
-    try {
-      const det = await backend.detectMaskPerson(activePhoto.id, 52, 20);
-      void backend.getAiEngineStatus().then(setAiStatus).catch(() => {});
-      const activePx = det.alpha.reduce((acc, v) => acc + (v > 100 ? 1 : 0), 0);
-      if (det.alpha.length === 0 || activePx / det.alpha.length < 0.002) {
+  const handleCreateAutoPerson = () =>
+    runDetection("Detectando persona (IA)…", async (photoId) => {
+      const det = await backend.detectMaskPerson(photoId, 52, 20);
+      if (det.coverage_pct < 0.2) {
         pushToast(
           "No se detectó ninguna persona en esta fotografía. Prueba con «Sujeto» o «Seleccionar objeto IA».",
           "info"
         );
         return;
       }
-      const newMask: MaskLayer = {
-        id: makeMaskId(),
-        name: `Persona ${recipe.masks.length + 1}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1.0,
-        photo_space: true,
-        kind: {
+      const count = await addMasks(photoId, "Máscara IA: Persona", (n) => [
+        makeMask(`Persona ${n + 1}`, {
           type: "auto_person",
           sensitivity: 52,
           feather: 20,
@@ -614,38 +771,18 @@ export const App: React.FC = () => {
           mask_width: det.width,
           mask_height: det.height,
           mask_alpha: det.alpha,
-        },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-      const next: Recipe = { ...recipe, masks: [...recipe.masks, newMask] };
-      setActiveMaskId(newMask.id);
-      setShowMaskOverlay(true);
-      setObjectPickActive(false);
-      await handleCommitRecipe(next, "Máscara IA: Persona");
-      pushToast("Persona detectada con recorte fino de cabello. La máscara gira automáticamente con la foto.");
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setDetectingMask(false);
-      setDetectingStatus(null);
-    }
-  };
+        }),
+      ]);
+      if (count > 0) {
+        pushToast("Persona detectada con recorte fino de cabello. La máscara gira automáticamente con la foto.");
+      }
+    });
 
-  const handleCreateAutoSubject = async () => {
-    if (!activePhoto) return;
-    setDetectingMask(true);
-    setDetectingStatus("Detectando sujeto (IA)…");
-    try {
-      const det = await backend.detectMaskSubject(activePhoto.id, 54, 22);
-      void backend.getAiEngineStatus().then(setAiStatus).catch(() => {});
-      const newMask: MaskLayer = {
-        id: makeMaskId(),
-        name: `Sujeto ${recipe.masks.length + 1}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1.0,
-        photo_space: true,
-        kind: {
+  const handleCreateAutoSubject = () =>
+    runDetection("Detectando sujeto (IA)…", async (photoId) => {
+      const det = await backend.detectMaskSubject(photoId, 54, 22);
+      const count = await addMasks(photoId, "Máscara automática: Sujeto", (n) => [
+        makeMask(`Sujeto ${n + 1}`, {
           type: "auto_subject",
           sensitivity: 54,
           feather: 22,
@@ -653,37 +790,18 @@ export const App: React.FC = () => {
           mask_width: det.width,
           mask_height: det.height,
           mask_alpha: det.alpha,
-        },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-      const next: Recipe = { ...recipe, masks: [...recipe.masks, newMask] };
-      setActiveMaskId(newMask.id);
-      setShowMaskOverlay(true);
-      setObjectPickActive(false);
-      await handleCommitRecipe(next, "Máscara automática: Sujeto");
-      pushToast("Sujeto detectado automáticamente. Invierte la máscara para editar el fondo.");
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setDetectingMask(false);
-      setDetectingStatus(null);
-    }
-  };
+        }),
+      ]);
+      if (count > 0) {
+        pushToast("Sujeto detectado automáticamente. Invierte la máscara para editar el fondo.");
+      }
+    });
 
-  const handleCreateAutoSky = async () => {
-    if (!activePhoto) return;
-    setDetectingMask(true);
-    setDetectingStatus("Detectando cielo (IA)…");
-    try {
-      const det = await backend.detectMaskSky(activePhoto.id, 52, 24);
-      const newMask: MaskLayer = {
-        id: makeMaskId(),
-        name: `Cielo ${recipe.masks.length + 1}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1.0,
-        photo_space: true,
-        kind: {
+  const handleCreateAutoSky = () =>
+    runDetection("Detectando cielo (IA)…", async (photoId) => {
+      const det = await backend.detectMaskSky(photoId, 52, 24);
+      const count = await addMasks(photoId, "Máscara automática: Cielo", (n) => [
+        makeMask(`Cielo ${n + 1}`, {
           type: "auto_sky",
           sensitivity: 52,
           feather: 24,
@@ -691,52 +809,17 @@ export const App: React.FC = () => {
           mask_width: det.width,
           mask_height: det.height,
           mask_alpha: det.alpha,
-        },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-      const next: Recipe = { ...recipe, masks: [...recipe.masks, newMask] };
-      setActiveMaskId(newMask.id);
-      setShowMaskOverlay(true);
-      setObjectPickActive(false);
-      await handleCommitRecipe(next, "Máscara automática: Cielo");
-      pushToast("Cielo detectado automáticamente.");
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setDetectingMask(false);
-      setDetectingStatus(null);
-    }
-  };
+        }),
+      ]);
+      if (count > 0) pushToast("Cielo detectado automáticamente.");
+    });
 
-  const handleDetectObjectBox = async (
-    seedX: number,
-    seedY: number,
-    boxW: number,
-    boxH: number
-  ) => {
-    if (!activePhoto) return;
-    setDetectingMask(true);
-    setDetectingStatus("Segmentando objeto (MobileSAM)…");
-    setObjectPickActive(false);
-    try {
-      const det = await backend.detectMaskObject(
-        activePhoto.id,
-        seedX,
-        seedY,
-        boxW,
-        boxH,
-        52,
-        18
-      );
-      void backend.getAiEngineStatus().then(setAiStatus).catch(() => {});
-      const newMask: MaskLayer = {
-        id: makeMaskId(),
-        name: `Objeto IA ${recipe.masks.length + 1}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1.0,
-        photo_space: true,
-        kind: {
+  const handleDetectObjectBox = (seedX: number, seedY: number, boxW: number, boxH: number) =>
+    runDetection("Segmentando objeto (MobileSAM)…", async (photoId) => {
+      setObjectPickActive(false);
+      const det = await backend.detectMaskObject(photoId, seedX, seedY, boxW, boxH, 52, 18);
+      const count = await addMasks(photoId, "Máscara IA (SAM): Objeto", (n) => [
+        makeMask(`Objeto IA ${n + 1}`, {
           type: "auto_object",
           seed_x: Number(seedX.toFixed(4)),
           seed_y: Number(seedY.toFixed(4)),
@@ -748,319 +831,224 @@ export const App: React.FC = () => {
           mask_width: det.width,
           mask_height: det.height,
           mask_alpha: det.alpha,
-        },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-      const next: Recipe = { ...recipe, masks: [...recipe.masks, newMask] };
-      setActiveMaskId(newMask.id);
-      setShowMaskOverlay(true);
-      await handleCommitRecipe(next, "Máscara IA (SAM): Objeto");
-      pushToast("Objeto segmentado con MobileSAM. Puedes afinar detalles con «Añadir/Restar pincel».");
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setDetectingMask(false);
-      setDetectingStatus(null);
-    }
-  };
+        }),
+      ]);
+      if (count > 0) {
+        pushToast("Objeto segmentado con MobileSAM. Puedes afinar detalles con «Añadir/Restar pincel».");
+      }
+    });
 
-  const handleRedetectMask = async (
-    mask: MaskLayer,
-    sensitivity: number,
-    feather: number
-  ) => {
-    if (!activePhoto) return;
-    setDetectingMask(true);
-    setDetectingStatus("Recalculando máscara IA…");
-    try {
-      let det;
-      if (mask.kind.type === "auto_person") {
-        det = await backend.detectMaskPerson(activePhoto.id, sensitivity, feather);
-      } else if (mask.kind.type === "auto_subject") {
-        det = await backend.detectMaskSubject(activePhoto.id, sensitivity, feather);
-      } else if (mask.kind.type === "auto_sky") {
-        det = await backend.detectMaskSky(activePhoto.id, sensitivity, feather);
-      } else if (mask.kind.type === "auto_object") {
+  const redetectSeqRef = useRef(0);
+  const handleRedetectMask = (mask: MaskLayer, sensitivity: number, feather: number) => {
+    const seq = ++redetectSeqRef.current;
+    return runDetection("Recalculando máscara IA…", async (photoId) => {
+      const { kind } = mask;
+      let det: DetectedMaskResponse;
+      if (kind.type === "auto_person") {
+        det = await backend.detectMaskPerson(photoId, sensitivity, feather);
+      } else if (kind.type === "auto_subject") {
+        det = await backend.detectMaskSubject(photoId, sensitivity, feather);
+      } else if (kind.type === "auto_sky") {
+        det = await backend.detectMaskSky(photoId, sensitivity, feather);
+      } else if (kind.type === "auto_object") {
         det = await backend.detectMaskObject(
-          activePhoto.id,
-          mask.kind.seed_x,
-          mask.kind.seed_y,
-          mask.kind.box_w,
-          mask.kind.box_h,
+          photoId,
+          kind.seed_x,
+          kind.seed_y,
+          kind.box_w,
+          kind.box_h,
           sensitivity,
           feather
         );
       } else {
         return;
       }
-
-      const updated: MaskLayer = {
-        ...mask,
-        photo_space: true,
-        kind: {
-          ...mask.kind,
-          sensitivity,
-          feather,
-          mask_width: det.width,
-          mask_height: det.height,
-          mask_alpha: det.alpha,
-        },
-      };
-      const next: Recipe = {
-        ...recipe,
-        masks: recipe.masks.map((m) => (m.id === mask.id ? updated : m)),
-      };
-      await handleCommitRecipe(next, `Refinar detección (${mask.name})`);
-    } catch (err) {
-      pushToast(String(err), "error");
-    } finally {
-      setDetectingMask(false);
-      setDetectingStatus(null);
-    }
+      // The slider moved again meanwhile: a newer detection is on its way.
+      if (seq !== redetectSeqRef.current) return;
+      await commitFor(photoId, `Refinar detección (${mask.name})`, (r) => ({
+        ...r,
+        // Start from the mask as it is now, keeping strokes painted during the detection.
+        masks: r.masks.map((m) =>
+          m.id === mask.id && m.kind.type === kind.type && "sensitivity" in m.kind
+            ? {
+                ...m,
+                photo_space: true,
+                kind: {
+                  ...m.kind,
+                  sensitivity,
+                  feather,
+                  mask_width: det.width,
+                  mask_height: det.height,
+                  mask_alpha: det.alpha,
+                },
+              }
+            : m
+        ),
+      }));
+    });
   };
 
   const handleCreateParametricMask = async (
     kindType: "radial" | "linear" | "brush" | "luminance"
   ) => {
-    if (!activePhoto) return;
-    const id = makeMaskId();
-    const num = recipe.masks.length + 1;
-    let newMask: MaskLayer;
-    if (kindType === "radial") {
-      newMask = {
-        id,
-        name: `Degradado radial ${num}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1,
-        photo_space: true,
-        kind: { type: "radial", cx: 0.5, cy: 0.5, rx: 0.28, ry: 0.28, rotation_deg: 0, feather: 50 },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-    } else if (kindType === "linear") {
-      newMask = {
-        id,
-        name: `Degradado lineal ${num}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1,
-        photo_space: true,
-        kind: { type: "linear", x0: 0.5, y0: 0.12, x1: 0.5, y1: 0.62 },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-    } else if (kindType === "brush") {
-      newMask = {
-        id,
-        name: `Pincel ${num}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1,
-        photo_space: true,
-        kind: { type: "brush", strokes: [] },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-      setBrushConfig((c) => ({ ...c, active: true, erase: false }));
-    } else {
-      newMask = {
-        id,
-        name: `Luminancia ${num}`,
-        enabled: true,
-        inverted: false,
-        opacity: 1,
-        photo_space: true,
-        kind: { type: "luminance_range", min_luma: 0.55, max_luma: 1.0, feather: 0.12 },
-        adjustments: createDefaultMaskAdjustments(),
-      };
-    }
-    const next: Recipe = { ...recipe, masks: [...recipe.masks, newMask] };
-    setActiveMaskId(id);
-    setShowMaskOverlay(true);
-    setObjectPickActive(false);
-    await handleCommitRecipe(next, `Crear ${newMask.name}`);
+    const photoId = editablePhotoId();
+    if (!photoId) return;
+    const [name, kind]: [string, MaskKind] =
+      kindType === "radial"
+        ? [
+            "Degradado radial",
+            { type: "radial", cx: 0.5, cy: 0.5, rx: 0.28, ry: 0.28, rotation_deg: 0, feather: 50 },
+          ]
+        : kindType === "linear"
+          ? ["Degradado lineal", { type: "linear", x0: 0.5, y0: 0.12, x1: 0.5, y1: 0.62 }]
+          : kindType === "brush"
+            ? ["Pincel", { type: "brush", strokes: [] }]
+            : [
+                "Luminancia",
+                { type: "luminance_range", min_luma: 0.55, max_luma: 1.0, feather: 0.12 },
+              ];
+    if (kindType === "brush") setBrushConfig((c) => ({ ...c, active: true, erase: false }));
+    await addMasks(photoId, `Crear ${name}`, (n) => [makeMask(`${name} ${n + 1}`, kind)]);
+  };
+
+  /** Recipe with one mask replaced by its new version. */
+  const withMask = (next: MaskLayer): Recipe => {
+    const current = sessionRef.current.recipe;
+    return { ...current, masks: current.masks.map((m) => (m.id === next.id ? next : m)) };
   };
 
   const handleAppendBrushStroke = (stroke: BrushStroke) => {
     if (!activeMask) return;
-    let updated: MaskLayer = activeMask;
-    if (activeMask.kind.type === "brush") {
+    const { kind } = activeMask;
+    let updated: MaskLayer;
+    if (kind.type === "brush") {
+      updated = { ...activeMask, kind: { ...kind, strokes: [...kind.strokes, stroke] } };
+    } else if ("refine_strokes" in kind) {
       updated = {
         ...activeMask,
-        kind: { ...activeMask.kind, strokes: [...activeMask.kind.strokes, stroke] },
-      };
-    } else if (
-      activeMask.kind.type === "auto_person" ||
-      activeMask.kind.type === "auto_subject" ||
-      activeMask.kind.type === "auto_sky" ||
-      activeMask.kind.type === "auto_object" ||
-      activeMask.kind.type === "auto_layer"
-    ) {
-      updated = {
-        ...activeMask,
-        kind: {
-          ...activeMask.kind,
-          refine_strokes: [...activeMask.kind.refine_strokes, stroke],
-        },
+        kind: { ...kind, refine_strokes: [...kind.refine_strokes, stroke] },
       };
     } else {
       return;
     }
-    const next: Recipe = {
-      ...recipe,
-      masks: recipe.masks.map((m) => (m.id === activeMask.id ? updated : m)),
-    };
     void handleCommitRecipe(
-      next,
+      withMask(updated),
       stroke.erase ? `Borrar en ${activeMask.name}` : `Pintar en ${activeMask.name}`
     );
   };
 
-  const handleUndo = useCallback(async () => {
-    if (!activePhoto) return;
-    setSaveState("saving");
-    try {
-      const rev = await backend.undoPhoto(activePhoto.id);
-      if (rev) {
-        setRecipe(rev.recipe);
-        setHistory(await backend.getPhotoHistory(activePhoto.id));
-        requestRender(activePhoto.id, rev.recipe, { reduced: false });
+  // ---- History ----
+
+  const moveInHistory = async (move: (photoId: string) => Promise<RevisionRecord | null>) => {
+    const photoId = editablePhotoId();
+    if (!photoId) return;
+    await trackSave(async () => {
+      const rev = await move(photoId);
+      if (!rev) return;
+      if (editablePhotoId() === photoId) {
+        applySession({ photoId, recipe: rev.recipe, interactive: false });
       }
-      setSaveState("saved");
+      await syncRevision(photoId);
+    });
+  };
+
+  const handleUndo = () => moveInHistory(backend.undoPhoto);
+  const handleRedo = () => moveInHistory(backend.redoPhoto);
+  const handleSelectRevision = (revId: string) =>
+    moveInHistory((photoId) => backend.selectRevision(photoId, revId));
+
+  // ---- Selection, stars & favorites ----
+
+  /** Where a Shift+click range starts: the last photo chosen without Shift. */
+  const rangeAnchorRef = useRef<string | null>(null);
+
+  const handleSelectPhoto = (photo: PhotoRecord, multi: boolean, range: boolean) => {
+    if (range) {
+      const anchor = photos.findIndex((p) => p.id === (rangeAnchorRef.current ?? activePhotoId));
+      const target = photos.findIndex((p) => p.id === photo.id);
+      if (anchor !== -1 && target !== -1) {
+        const [start, end] = anchor < target ? [anchor, target] : [target, anchor];
+        setSelectedIds(photos.slice(start, end + 1).map((p) => p.id));
+        setActivePhotoId(photo.id);
+        return;
+      }
+    }
+    rangeAnchorRef.current = photo.id;
+    if (multi && selectedIds.includes(photo.id) && selectedIds.length > 1) {
+      const rest = selectedIds.filter((id) => id !== photo.id);
+      setSelectedIds(rest);
+      if (photo.id === activePhotoId) setActivePhotoId(rest[rest.length - 1]);
+      return;
+    }
+    setSelectedIds(
+      multi ? [...selectedIds.filter((id) => id !== photo.id), photo.id] : [photo.id]
+    );
+    setActivePhotoId(photo.id);
+  };
+
+  const handleSetStars = async (photoId: string, stars: number) => {
+    try {
+      await backend.setPhotoStars(photoId, stars);
+      setPhotos((prev) => prev.map((p) => (p.id === photoId ? { ...p, stars } : p)));
     } catch (err) {
-      setSaveState("error");
       pushToast(String(err), "error");
     }
-  }, [activePhoto, pushToast, requestRender]);
+  };
 
-  const handleRedo = useCallback(async () => {
-    if (!activePhoto) return;
-    setSaveState("saving");
+  const handleToggleFavorite = async (photoId: string, favorite: boolean) => {
     try {
-      const rev = await backend.redoPhoto(activePhoto.id);
-      if (rev) {
-        setRecipe(rev.recipe);
-        setHistory(await backend.getPhotoHistory(activePhoto.id));
-        requestRender(activePhoto.id, rev.recipe, { reduced: false });
-      }
-      setSaveState("saved");
+      await backend.setPhotoFavorite(photoId, favorite);
+      setPhotos((prev) =>
+        prev.map((p) => (p.id === photoId ? { ...p, is_favorite: favorite } : p))
+      );
     } catch (err) {
-      setSaveState("error");
       pushToast(String(err), "error");
     }
-  }, [activePhoto, pushToast, requestRender]);
+  };
 
-  const handleSelectRevision = useCallback(
-    async (revId: string) => {
-      if (!activePhoto) return;
-      setSaveState("saving");
-      try {
-        const rev = await backend.selectRevision(activePhoto.id, revId);
-        setRecipe(rev.recipe);
-        setHistory(await backend.getPhotoHistory(activePhoto.id));
-        setSaveState("saved");
-        requestRender(activePhoto.id, rev.recipe, { reduced: false });
-      } catch (err) {
-        setSaveState("error");
-        pushToast(String(err), "error");
-      }
-    },
-    [activePhoto, pushToast, requestRender]
-  );
+  const handleSampleEyedropper = async (normX: number, normY: number) => {
+    const photoId = editablePhotoId();
+    if (!photoId || !activePhoto || !frame) return;
+    try {
+      const [temp, tint] = await backend.sampleWbEyedropper(
+        photoId,
+        // The click refers to the framing on screen, which in crop mode is the whole photo.
+        { ...sessionRef.current.recipe, geometry: frame.geometry },
+        normX,
+        normY
+      );
+      setEyedropperActive(false);
+      await commitFor(photoId, "Balance con cuentagotas gris", (r) => ({
+        ...r,
+        white_balance: {
+          mode: activePhoto.is_raw ? "custom" : "relative",
+          temperature: Number(temp.toFixed(1)),
+          tint: Number(tint.toFixed(1)),
+        },
+      }));
+    } catch (err) {
+      pushToast(String(err), "warn");
+    }
+  };
 
-  const handleSelectPhoto = useCallback(
-    (photo: PhotoRecord, multi: boolean, range: boolean) => {
-      setActivePhotoId(photo.id);
-      if (range && activePhotoId) {
-        const idxA = photos.findIndex((p) => p.id === activePhotoId);
-        const idxB = photos.findIndex((p) => p.id === photo.id);
-        if (idxA !== -1 && idxB !== -1) {
-          const [start, end] = idxA < idxB ? [idxA, idxB] : [idxB, idxA];
-          setSelectedIds(photos.slice(start, end + 1).map((p) => p.id));
-          return;
-        }
-      }
-      if (multi) {
-        setSelectedIds((prev) =>
-          prev.includes(photo.id)
-            ? prev.length > 1
-              ? prev.filter((id) => id !== photo.id)
-              : prev
-            : [...prev, photo.id]
-        );
-      } else {
-        setSelectedIds([photo.id]);
-      }
-    },
-    [activePhotoId, photos]
-  );
-
-  const handleSetStars = useCallback(
-    async (photoId: string, stars: number) => {
-      try {
-        await backend.setPhotoStars(photoId, stars);
-        setPhotos((prev) => prev.map((p) => (p.id === photoId ? { ...p, stars } : p)));
-      } catch (err) {
-        pushToast(String(err), "error");
-      }
-    },
-    [pushToast]
-  );
-
-  const handleToggleFavorite = useCallback(
-    async (photoId: string, favorite: boolean) => {
-      try {
-        await backend.setPhotoFavorite(photoId, favorite);
-        setPhotos((prev) =>
-          prev.map((p) => (p.id === photoId ? { ...p, is_favorite: favorite } : p))
-        );
-      } catch (err) {
-        pushToast(String(err), "error");
-      }
-    },
-    [pushToast]
-  );
-
-  const handleSampleEyedropper = useCallback(
-    async (normX: number, normY: number) => {
-      if (!activePhoto) return;
-      try {
-        const [temp, tint] = await backend.sampleWbEyedropper(
-          activePhoto.id,
-          recipe,
-          normX,
-          normY
-        );
-        const next: Recipe = {
-          ...recipe,
-          white_balance: {
-            mode: activePhoto.is_raw ? "custom" : "relative",
-            temperature: Number(temp.toFixed(1)),
-            tint: Number(tint.toFixed(1)),
-          },
-        };
-        setEyedropperActive(false);
-        await handleCommitRecipe(next, "Balance con cuentagotas gris");
-      } catch (err) {
-        pushToast(String(err), "warn");
-      }
-    },
-    [activePhoto, handleCommitRecipe, pushToast, recipe]
-  );
+  // ---- Presets & batch ----
 
   const handleCreatePreset = async (name: string, groups: AdjustmentGroup[]) => {
-    const partial: PresetRecord["groups"] = {};
-    for (const g of groups) {
-      if (g === "light") partial.light = recipe.light;
-      if (g === "white_balance") partial.white_balance = recipe.white_balance;
-      if (g === "color") partial.color = recipe.color;
-      if (g === "presence") partial.presence = recipe.presence;
-      if (g === "hsl") partial.hsl = recipe.hsl;
-      if (g === "calibration") partial.calibration = recipe.calibration;
-      if (g === "color_grading") partial.color_grading = recipe.color_grading;
-      if (g === "curves") partial.curves = recipe.curves;
-      if (g === "detail") partial.detail = recipe.detail;
-      if (g === "geometry") partial.geometry = recipe.geometry;
-      if (g === "masks") partial.masks = recipe.masks;
-    }
+    const has = (g: AdjustmentGroup) => groups.includes(g);
+    const partial: PresetRecord["groups"] = {
+      ...(has("color_profile") && { camera_profile: recipe.camera_profile }),
+      ...(has("light") && { light: recipe.light }),
+      ...(has("white_balance") && { white_balance: recipe.white_balance }),
+      ...(has("color") && { color: recipe.color }),
+      ...(has("presence") && { presence: recipe.presence }),
+      ...(has("hsl") && { hsl: recipe.hsl }),
+      ...(has("calibration") && { calibration: recipe.calibration }),
+      ...(has("color_grading") && { color_grading: recipe.color_grading }),
+      ...(has("curves") && { curves: recipe.curves }),
+      ...(has("detail") && { detail: recipe.detail }),
+      ...(has("geometry") && { geometry: recipe.geometry }),
+      ...(has("masks") && { masks: recipe.masks }),
+    };
     try {
       await backend.savePreset({
         schema_version: 1,
@@ -1076,28 +1064,30 @@ export const App: React.FC = () => {
   };
 
   const handleApplyPreset = async (preset: PresetRecord) => {
-    if (!activePhoto) return;
+    const current = sessionRef.current.recipe;
+    const g = preset.groups;
     const next: Recipe = {
-      ...recipe,
-      light: preset.groups.light ?? recipe.light,
-      white_balance: preset.groups.white_balance ?? recipe.white_balance,
-      color: preset.groups.color ?? recipe.color,
-      presence: preset.groups.presence ?? recipe.presence,
-      hsl: preset.groups.hsl ?? recipe.hsl,
-      calibration: preset.groups.calibration ?? recipe.calibration,
-      color_grading: preset.groups.color_grading ?? recipe.color_grading,
-      curves: preset.groups.curves ?? recipe.curves,
-      detail: preset.groups.detail ?? recipe.detail,
-      geometry: preset.groups.geometry ?? recipe.geometry,
-      masks: preset.groups.masks ?? recipe.masks,
+      ...current,
+      camera_profile: g.camera_profile ?? current.camera_profile,
+      light: g.light ?? current.light,
+      white_balance: g.white_balance ?? current.white_balance,
+      color: g.color ?? current.color,
+      presence: g.presence ?? current.presence,
+      hsl: g.hsl ?? current.hsl,
+      calibration: g.calibration ?? current.calibration,
+      color_grading: g.color_grading ?? current.color_grading,
+      curves: g.curves ?? current.curves,
+      detail: g.detail ?? current.detail,
+      geometry: g.geometry ?? current.geometry,
+      masks: g.masks ?? current.masks,
     };
     await handleCommitRecipe(next, `Ajuste: ${preset.name}`);
   };
 
   const handleImportPreset = async () => {
-    const path = await backend.pickPresetImportFile();
-    if (!path) return;
     try {
+      const path = await backend.pickPresetImportFile();
+      if (!path) return;
       const saved = await backend.readPresetFileAndImport(path);
       setPresets(await backend.listPresets());
       pushToast(`Ajuste «${saved.name}» importado.`);
@@ -1107,9 +1097,9 @@ export const App: React.FC = () => {
   };
 
   const handleExportPreset = async (preset: PresetRecord) => {
-    const dest = await backend.pickPresetSaveFile(preset.name);
-    if (!dest) return;
     try {
+      const dest = await backend.pickPresetSaveFile(preset.name);
+      if (!dest) return;
       await backend.writePresetToFile(preset.id, dest);
       pushToast(`Ajuste «${preset.name}» exportado en JSON.`);
     } catch (err) {
@@ -1127,52 +1117,76 @@ export const App: React.FC = () => {
     }
   };
 
+  const batchTargets = useMemo(() => {
+    const selected = new Set(selectedIds);
+    return photos.filter((p) => selected.has(p.id) && p.id !== activePhotoId);
+  }, [photos, selectedIds, activePhotoId]);
+
+  const handleOpenBatchSync = (trigger: HTMLElement | null) => {
+    if (batchTargets.length === 0) {
+      pushToast("Selecciona también las fotos de destino (Ctrl+clic o Mayús+clic en la tira).", "warn");
+      return;
+    }
+    lastFocusTriggerRef.current = trigger;
+    setShowBatchSync(true);
+  };
+
   const handleConfirmBatchSync = async (groups: AdjustmentGroup[]) => {
-    if (!activePhoto) return;
-    const targets = selectedIds.length > 0 ? selectedIds : [activePhoto.id];
+    if (!editablePhotoId()) return;
     setShowBatchSync(false);
     restoreFocus();
-    setSaveState("saving");
-    try {
+    await trackSave(async () => {
       const res = await backend.applyGroupsBatch(
-        recipe,
+        sessionRef.current.recipe,
         groups,
-        targets,
+        batchTargets.map((p) => p.id),
         `Sincronización (${groups.length} grupos)`
       );
       setLastBatchOp(res);
-      setSaveState("saved");
-      await refreshCatalog(filter);
+      refreshLoadedThumbs(res.affected_photo_ids);
+      await refreshCatalog();
       pushToast(`Ajustes aplicados atómicamente a ${res.affected_photo_ids.length} fotos.`);
-    } catch (err) {
-      setSaveState("error");
-      pushToast(String(err), "error");
-    }
+    });
   };
 
   const handleRevertLastBatch = async () => {
     if (!lastBatchOp) return;
-    setSaveState("saving");
-    try {
-      const ids = await backend.revertBatchOperation(lastBatchOp.batch_op_id);
+    await trackSave(async () => {
+      const res = await backend.revertBatchOperation(lastBatchOp.batch_op_id);
       setLastBatchOp(null);
-      setSaveState("saved");
-      await refreshCatalog(filter);
-      if (activePhoto) {
-        const rec = await backend.getPhotoRecipe(activePhoto.id);
-        setRecipe(rec);
-        setHistory(await backend.getPhotoHistory(activePhoto.id));
-        requestRender(activePhoto.id, rec, { reduced: false });
-      }
-      pushToast(`Lote revertido en un paso (${ids.length} fotos restauradas).`);
-    } catch (err) {
-      setSaveState("error");
-      pushToast(String(err), "error");
-    }
+      refreshLoadedThumbs(res.reverted_photo_ids);
+      await Promise.all([refreshCatalog(), reloadActiveRecipe()]);
+      const kept = res.skipped_photo_ids.length;
+      pushToast(
+        `Lote revertido en un paso (${res.reverted_photo_ids.length} fotos restauradas).` +
+          (kept > 0 ? ` ${kept} conservan los cambios que hiciste después.` : "")
+      );
+    });
   };
 
-  // Global Keyboard Navigation & Shortcuts
-  useEffect(() => {
+  // ---- Before / after comparison ----
+
+  const holdKeyRef = useRef<string | null>(null);
+  const releaseHold = useCallback(() => {
+    if (holdKeyRef.current === null) return;
+    holdKeyRef.current = null;
+    setBeforeAfterMode((m) => (m === "hold" ? "off" : m));
+  }, []);
+
+  // ---- Global Keyboard Navigation & Shortcuts ----
+
+  const openImport = (trigger: HTMLElement | null) => {
+    lastFocusTriggerRef.current = trigger;
+    setDroppedPaths(null);
+    setShowImport(true);
+  };
+
+  const openExport = (trigger: HTMLElement | null) => {
+    lastFocusTriggerRef.current = trigger;
+    setShowExport(true);
+  };
+
+  const handleKeyDown = useEvent((e: KeyboardEvent) => {
     const anyModalOpen =
       showImport ||
       showExport ||
@@ -1180,162 +1194,250 @@ export const App: React.FC = () => {
       showPreferences ||
       relinkTarget !== null ||
       confirmRemoveIds !== null;
+    if (anyModalOpen) return;
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      const inEditable =
-        target instanceof HTMLInputElement ||
-        target instanceof HTMLTextAreaElement ||
-        target instanceof HTMLSelectElement;
+    const target = e.target;
+    const isRange = target instanceof HTMLInputElement && target.type === "range";
+    const isToggle =
+      target instanceof HTMLInputElement && ["checkbox", "radio"].includes(target.type);
+    const typing =
+      target instanceof HTMLTextAreaElement ||
+      target instanceof HTMLSelectElement ||
+      (target instanceof HTMLInputElement && !isRange && !isToggle);
+    const key = e.key.toLowerCase();
 
-      if (e.ctrlKey && e.key.toLowerCase() === "i" && !anyModalOpen) {
-        e.preventDefault();
-        lastFocusTriggerRef.current = document.activeElement as HTMLElement | null;
-        setShowImport(true);
-        return;
+    // Before the modifier check: Spanish keyboards type "\" with AltGr, which reports Ctrl+Alt.
+    if (e.key === "\\" && !typing) {
+      e.preventDefault();
+      if (!e.repeat && activeAvailable) {
+        holdKeyRef.current = e.code;
+        setBeforeAfterMode("hold");
       }
-      if (e.ctrlKey && e.key.toLowerCase() === "e" && !anyModalOpen && photos.length > 0) {
-        e.preventDefault();
-        lastFocusTriggerRef.current = document.activeElement as HTMLElement | null;
-        setShowExport(true);
-        return;
-      }
-      if (e.ctrlKey && e.key.toLowerCase() === "z" && !inEditable && !anyModalOpen) {
-        e.preventDefault();
-        if (e.shiftKey) void handleRedo();
-        else void handleUndo();
-        return;
-      }
-      if (e.ctrlKey && e.key.toLowerCase() === "y" && !inEditable && !anyModalOpen) {
-        e.preventDefault();
-        void handleRedo();
-        return;
-      }
+      return;
+    }
 
-      if (anyModalOpen || inEditable) return;
+    if (e.ctrlKey && !e.altKey) {
+      if (key === "i") {
+        e.preventDefault();
+        openImport(document.activeElement as HTMLElement | null);
+      } else if (key === "e" && photos.length > 0) {
+        e.preventDefault();
+        openExport(document.activeElement as HTMLElement | null);
+      } else if ((key === "z" || key === "y") && !typing) {
+        e.preventDefault();
+        void (key === "y" || e.shiftKey ? handleRedo() : handleUndo());
+      }
+      return;
+    }
+    if (typing || e.ctrlKey || e.altKey || e.metaKey) return;
 
-      if (e.key === "\\" && activePhoto) {
-        e.preventDefault();
-        if (beforeAfterMode !== "hold") {
-          setBeforeAfterMode("hold");
-          if (!originalFrame) {
-            requestRender(activePhoto.id, recipe, { reduced: false, alsoOriginal: true });
-          }
-        }
-        return;
-      }
+    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && photos.length > 0 && !isRange) {
+      e.preventDefault();
+      const curIdx = photos.findIndex((p) => p.id === activePhotoId);
+      const delta = e.key === "ArrowRight" ? 1 : -1;
+      const next = photos[curIdx === -1 ? 0 : (curIdx + delta + photos.length) % photos.length];
+      rangeAnchorRef.current = next.id;
+      setActivePhotoId(next.id);
+      setSelectedIds([next.id]);
+      return;
+    }
+    if (e.repeat) return;
 
-      if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && photos.length > 0) {
-        e.preventDefault();
-        const curIdx = photos.findIndex((p) => p.id === activePhotoId);
-        const delta = e.key === "ArrowRight" ? 1 : -1;
-        const nextIdx =
-          curIdx === -1 ? 0 : (curIdx + delta + photos.length) % photos.length;
-        const nextPhoto = photos[nextIdx];
-        setActivePhotoId(nextPhoto.id);
-        setSelectedIds([nextPhoto.id]);
-        return;
-      }
+    if (e.key === "Escape") {
+      setEyedropperActive(false);
+      setObjectPickActive(false);
+      setBrushConfig((c) => ({ ...c, active: false }));
+      if (activeToolTab === "crop") handleSelectToolTab("edit");
+      return;
+    }
 
-      if (activePhoto && ["0", "1", "2", "3", "4", "5"].includes(e.key)) {
-        e.preventDefault();
-        void handleSetStars(activePhoto.id, Number(e.key));
-        return;
-      }
-      if (activePhoto && (e.key.toLowerCase() === "f" || e.key.toLowerCase() === "p")) {
-        e.preventDefault();
-        void handleToggleFavorite(activePhoto.id, !activePhoto.is_favorite);
-        return;
-      }
-      if (e.key.toLowerCase() === "z" && activePhoto) {
-        e.preventDefault();
-        setZoomMode((m) => (m === "100" ? "fit" : "100"));
-        setZoomScale(1.0);
-        setPan({ x: 0, y: 0 });
-        return;
-      }
-
-      if (e.key === "F6") {
-        e.preventDefault();
-        setPanels((p) => ({ ...p, bottom: !p.bottom }));
-      } else if (e.key === "F7") {
-        e.preventDefault();
-        setPanels((p) => ({ ...p, left: !p.left }));
-      } else if (e.key === "F8") {
-        e.preventDefault();
-        setPanels((p) => ({ ...p, right: !p.right }));
-      } else if (e.key.toLowerCase() === "g") {
-        setActiveModule("library");
-      } else if (e.key.toLowerCase() === "d") {
-        setActiveModule("develop");
-      } else if (e.key.toLowerCase() === "m" && activePhoto) {
-        setActiveModule("develop");
-        setActiveToolTab((t) => (t === "masks" ? "edit" : "masks"));
-      } else if (e.key.toLowerCase() === "o" && activeToolTab === "masks") {
-        setShowMaskOverlay((v) => !v);
-      } else if (e.key.toLowerCase() === "w" && activePhoto) {
-        setEyedropperActive((v) => !v);
-      } else if (e.key.toLowerCase() === "r" && activePhoto) {
-        const nextCrop = !cropModeActive;
-        setCropModeActive(nextCrop);
-        setActiveToolTab(nextCrop ? "crop" : "edit");
-      } else if (e.key.toLowerCase() === "j") {
-        setShowClippingOverlay((v) => !v);
-      } else if (e.key === "Escape") {
-        setEyedropperActive(false);
-        setCropModeActive(false);
-        setObjectPickActive(false);
-        setBrushConfig((c) => ({ ...c, active: false }));
-      }
+    const panelKeys: Record<string, "left" | "right" | "bottom"> = {
+      F6: "bottom",
+      F7: "left",
+      F8: "right",
     };
+    const panel = panelKeys[e.key];
+    if (panel) {
+      e.preventDefault();
+      setPanels((p) => ({ ...p, [panel]: !p[panel] }));
+      return;
+    }
 
+    if (key === "g") setActiveModule("library");
+    else if (key === "d") setActiveModule("develop");
+    else if (key === "j") setShowClippingOverlay((v) => !v);
+    else if (key === "o" && activeToolTab === "masks") setShowMaskOverlay((v) => !v);
+    else if (!activePhoto) return;
+    else if (/^[0-5]$/.test(e.key)) void handleSetStars(activePhoto.id, Number(e.key));
+    else if (key === "f" || key === "p") {
+      void handleToggleFavorite(activePhoto.id, !activePhoto.is_favorite);
+    } else if (key === "z") {
+      if (zoomMode === "100") showFit();
+      else show100();
+    } else if (key === "m" || key === "r") {
+      setActiveModule("develop");
+      toggleToolTab(key === "m" ? "masks" : "crop");
+    } else if (key === "w") {
+      setActiveModule("develop");
+      setEyedropperActive((v) => !v);
+    }
+  });
+
+  useEffect(() => {
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key === "\\" && beforeAfterMode === "hold") {
-        setBeforeAfterMode("off");
-      }
+      if (e.code === holdKeyRef.current) releaseHold();
     };
-
-    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", handleKeyDown);
     window.addEventListener("keyup", onKeyUp);
+    // Switching to another window swallows the key release.
+    window.addEventListener("blur", releaseHold);
     return () => {
-      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keydown", handleKeyDown);
       window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", releaseHold);
     };
-  }, [
-    activePhoto,
-    activePhotoId,
-    activeToolTab,
-    beforeAfterMode,
-    confirmRemoveIds,
-    cropModeActive,
-    handleRedo,
-    handleSetStars,
-    handleToggleFavorite,
-    handleUndo,
-    originalFrame,
-    photos,
-    recipe,
-    relinkTarget,
-    requestRender,
-    showBatchSync,
-    showExport,
-    showImport,
-    showPreferences,
-  ]);
+  }, [handleKeyDown, releaseHold]);
 
   const exportTargetPhotos = useMemo(() => {
-    const sel = photos.filter((p) => selectedIds.includes(p.id));
+    const selected = new Set(selectedIds);
+    const sel = photos.filter((p) => selected.has(p.id));
     if (sel.length > 0) return sel;
     return activePhoto ? [activePhoto] : [];
   }, [photos, selectedIds, activePhoto]);
 
   const handleImported = async (rep: ImportReport) => {
-    await refreshCatalog(filter);
-    if (rep.added_ids.length > 0) {
-      setActivePhotoId(rep.added_ids[0]);
-      setSelectedIds([rep.added_ids[0]]);
+    const first = rep.added_ids[0];
+    const list = await refreshCatalog();
+    if (!first) return;
+    if (list && !list.some((p) => p.id === first)) {
+      // The current filters hide what was just imported.
+      const all = createDefaultFilter();
+      filterRef.current = all;
+      setFilter(all);
+      await refreshCatalog();
     }
+    setActivePhotoId(first);
+    setSelectedIds([first]);
   };
+
+  // Identities that never change, so typing or dragging does not re-render every panel.
+  const onSelectPhoto = useEvent(handleSelectPhoto);
+  const onSetStars = useEvent(handleSetStars);
+  const onToggleFavorite = useEvent(handleToggleFavorite);
+  const onOpenImport = useEvent(openImport);
+  const onOpenExport = useEvent(openExport);
+  const onOpenBatchSync = useEvent(handleOpenBatchSync);
+  const onOpenRelink = useCallback((photo: PhotoRecord) => setRelinkTarget(photo), []);
+  const onOpenPreferences = useCallback((el: HTMLElement | null) => {
+    lastFocusTriggerRef.current = el;
+    setShowPreferences(true);
+  }, []);
+  const onToggleBeforeAfter = useCallback(
+    () => setBeforeAfterMode((m) => (m === "off" ? "split" : "off")),
+    []
+  );
+  const onCancelThumbQueue = useCallback(
+    () => void backend.cancelThumbnailQueue().then(setThumbQueue).catch(() => {}),
+    []
+  );
+  const onResumeThumbQueue = useCallback(
+    () => void backend.resumeThumbnailQueue().then(setThumbQueue).catch(() => {}),
+    []
+  );
+  const onShowFit = useEvent(showFit);
+  const onShow100 = useEvent(show100);
+  const onCreatePreset = useEvent(handleCreatePreset);
+  const onApplyPreset = useEvent(handleApplyPreset);
+  const onImportPreset = useEvent(handleImportPreset);
+  const onExportPreset = useEvent(handleExportPreset);
+  const onDeletePreset = useEvent(handleDeletePreset);
+  const onUndo = useEvent(handleUndo);
+  const onRedo = useEvent(handleRedo);
+  const onSelectRevision = useEvent(handleSelectRevision);
+  const onRevertLastBatch = useEvent(handleRevertLastBatch);
+  const onOpenInDevelop = useCallback((photo: PhotoRecord) => {
+    setActivePhotoId(photo.id);
+    setActiveModule("develop");
+  }, []);
+  const onSelectAll = useEvent(() => setSelectedIds(photos.map((p) => p.id)));
+  const onRequestRemove = useCallback((ids: string[], trigger: HTMLElement | null) => {
+    lastFocusTriggerRef.current = trigger;
+    setConfirmRemoveIds(ids);
+  }, []);
+  const onZoomChange = useCallback(
+    (mode: "fit" | "100" | "custom", scale: number, nextPan: { x: number; y: number }) => {
+      setZoomMode(mode);
+      setZoomScale(scale);
+      setPan(nextPan);
+    },
+    []
+  );
+  const onSampleEyedropper = useEvent(handleSampleEyedropper);
+  const onCommitCrop = useEvent((crop: Recipe["geometry"]["crop"]) => {
+    const current = sessionRef.current.recipe;
+    void handleCommitRecipe({ ...current, geometry: { ...current.geometry, crop } }, "Recorte");
+  });
+  const onDetectObjectBox = useEvent(handleDetectObjectBox);
+  const onUpdateActiveMaskPreview = useEvent((m: MaskLayer) => handlePreviewRecipe(withMask(m)));
+  const onCommitActiveMask = useEvent((m: MaskLayer, label: string) => {
+    void handleCommitRecipe(withMask(m), label);
+  });
+  const onAppendBrushStroke = useEvent(handleAppendBrushStroke);
+  const onToggleCropTab = useEvent(() => toggleToolTab("crop"));
+  const onToggleMasksTab = useEvent(() => toggleToolTab("masks"));
+  const onToggleEyedropper = useCallback(() => setEyedropperActive((v) => !v), []);
+  const onRotate90 = useEvent(() => {
+    const current = sessionRef.current.recipe;
+    void handleCommitRecipe(
+      { ...current, geometry: rotateGeometry90(current.geometry, 1) },
+      "Girar 90° horario"
+    );
+  });
+  const onSetActiveStars = useEvent((stars: number) => {
+    if (activePhoto) void handleSetStars(activePhoto.id, stars);
+  });
+  const onToggleActiveFavorite = useEvent(() => {
+    if (activePhoto) void handleToggleFavorite(activePhoto.id, !activePhoto.is_favorite);
+  });
+  const onTogglePanel = useCallback(
+    (which: "left" | "right" | "bottom") => setPanels((p) => ({ ...p, [which]: !p[which] })),
+    []
+  );
+  const onSelectToolTab = useEvent(handleSelectToolTab);
+  const onToggleClippingOverlay = useCallback(() => setShowClippingOverlay((v) => !v), []);
+  const onToggleCropFrame = useCallback(() => setCropFrameVisible((v) => !v), []);
+  const onInspect100 = useEvent(() => {
+    setActiveModule("develop");
+    show100();
+  });
+  const onAutoTone = useEvent(handleAutoTone);
+  const onToggleMaskOverlay = useCallback(() => setShowMaskOverlay((v) => !v), []);
+  const onDetectAllLayers = useEvent(handleDetectAllLayers);
+  const onAddDetectedLayer = useEvent(handleAddDetectedLayer);
+  const onAddAllDetectedLayers = useEvent(handleAddAllDetectedLayers);
+  const onCreateAutoPerson = useEvent(handleCreateAutoPerson);
+  const onCreateAutoSubject = useEvent(handleCreateAutoSubject);
+  const onCreateAutoSky = useEvent(handleCreateAutoSky);
+  const onToggleObjectPick = useCallback(() => {
+    setObjectPickActive((v) => !v);
+    setBrushConfig((c) => ({ ...c, active: false }));
+  }, []);
+  const onCreateRadial = useEvent(() => handleCreateParametricMask("radial"));
+  const onCreateLinear = useEvent(() => handleCreateParametricMask("linear"));
+  const onCreateBrush = useEvent(() => handleCreateParametricMask("brush"));
+  const onCreateLuminance = useEvent(() => handleCreateParametricMask("luminance"));
+  const onRedetectMask = useEvent(handleRedetectMask);
+  const onChangeBrushConfig = useCallback((cfg: BrushToolConfig) => {
+    setBrushConfig(cfg);
+    if (cfg.active) setObjectPickActive(false);
+  }, []);
+
+  const lastRenderInfo = useMemo(
+    () =>
+      frame ? { usedGpu: frame.header.used_gpu, elapsedMs: frame.header.elapsed_ms } : null,
+    [frame]
+  );
+  const activeThumbUrl = activePhotoId ? thumbUrls[activePhotoId] ?? null : null;
 
   return (
     <div
@@ -1353,74 +1455,46 @@ export const App: React.FC = () => {
       <TopBar
         activeModule={activeModule}
         onSelectModule={setActiveModule}
-        onOpenImport={(el) => {
-          lastFocusTriggerRef.current = el;
-          setDroppedPaths(null);
-          setShowImport(true);
-        }}
-        onOpenExport={(el) => {
-          lastFocusTriggerRef.current = el;
-          setShowExport(true);
-        }}
-        onOpenPreferences={(el) => {
-          lastFocusTriggerRef.current = el;
-          setShowPreferences(true);
-        }}
+        onOpenImport={onOpenImport}
+        onOpenExport={onOpenExport}
+        onOpenPreferences={onOpenPreferences}
         beforeAfterMode={beforeAfterMode}
-        onToggleBeforeAfter={() => {
-          if (!activePhoto) return;
-          const next = beforeAfterMode === "off" ? "split" : "off";
-          setBeforeAfterMode(next);
-          if (next === "split" && !originalFrame) {
-            requestRender(activePhoto.id, recipe, { reduced: false, alsoOriginal: true });
-          }
-        }}
+        onToggleBeforeAfter={onToggleBeforeAfter}
         saveState={saveState}
         hasActivePhoto={activePhoto !== null}
         selectedCount={exportTargetPhotos.length}
         thumbQueue={thumbQueue}
-        onCancelThumbQueue={() => void backend.cancelThumbnailQueue().then(setThumbQueue)}
-        onResumeThumbQueue={() => void backend.resumeThumbnailQueue().then(setThumbQueue)}
+        onCancelThumbQueue={onCancelThumbQueue}
+        onResumeThumbQueue={onResumeThumbQueue}
       />
 
       <main className="ml-workspace">
         {panels.left && (
           <LeftPanel
             activePhoto={activePhoto}
-            activeThumbUrl={activePhoto ? thumbUrls[activePhoto.id] ?? null : null}
+            activeThumbUrl={activeThumbUrl}
             zoomMode={zoomMode}
-            zoomPercent={zoomMode === "100" ? 100 : zoomScale * 100}
-            onSetZoomFit={() => {
-              setZoomMode("fit");
-              setPan({ x: 0, y: 0 });
-            }}
-            onSetZoom100={() => {
-              setZoomMode("100");
-              setZoomScale(1.0);
-              setPan({ x: 0, y: 0 });
-            }}
-            lastRenderInfo={
-              frame
-                ? { usedGpu: frame.header.used_gpu, elapsedMs: frame.header.elapsed_ms }
-                : null
-            }
+            zoomPercent={viewScale * 100}
+            onSetZoomFit={onShowFit}
+            onSetZoom100={onShow100}
+            lastRenderInfo={lastRenderInfo}
             folders={folders}
             totalPhotoCount={totalPhotoCount}
             filteredCount={photos.length}
             filter={filter}
             onChangeFilter={setFilter}
             presets={presets}
-            onCreatePreset={handleCreatePreset}
-            onApplyPreset={handleApplyPreset}
-            onImportPreset={handleImportPreset}
-            onExportPreset={handleExportPreset}
-            onDeletePreset={handleDeletePreset}
+            onCreatePreset={onCreatePreset}
+            onApplyPreset={onApplyPreset}
+            onImportPreset={onImportPreset}
+            onExportPreset={onExportPreset}
+            onDeletePreset={onDeletePreset}
             history={history}
-            onUndo={handleUndo}
-            onRedo={handleRedo}
-            onSelectRevision={handleSelectRevision}
+            onUndo={onUndo}
+            onRedo={onRedo}
+            onSelectRevision={onSelectRevision}
             lastBatchOp={lastBatchOp}
-            onRevertLastBatch={handleRevertLastBatch}
+            onRevertLastBatch={onRevertLastBatch}
           />
         )}
 
@@ -1432,36 +1506,22 @@ export const App: React.FC = () => {
               selectedIds={selectedIds}
               activePhotoId={activePhotoId}
               thumbUrls={thumbUrls}
-              onSelectPhoto={handleSelectPhoto}
-              onOpenInDevelop={(photo) => {
-                setActivePhotoId(photo.id);
-                setActiveModule("develop");
-              }}
-              onSelectAll={() => setSelectedIds(photos.map((p) => p.id))}
-              onSetStars={handleSetStars}
-              onToggleFavorite={handleToggleFavorite}
-              onOpenRelink={(photo) => setRelinkTarget(photo)}
-              onRequestRemove={(ids, trigger) => {
-                lastFocusTriggerRef.current = trigger;
-                setConfirmRemoveIds(ids);
-              }}
-              onOpenBatchSync={(trigger) => {
-                lastFocusTriggerRef.current = trigger;
-                setShowBatchSync(true);
-              }}
-              onOpenExport={(trigger) => {
-                lastFocusTriggerRef.current = trigger;
-                setShowExport(true);
-              }}
-              onOpenImport={(trigger) => {
-                lastFocusTriggerRef.current = trigger;
-                setDroppedPaths(null);
-                setShowImport(true);
-              }}
+              onSelectPhoto={onSelectPhoto}
+              onOpenInDevelop={onOpenInDevelop}
+              onSelectAll={onSelectAll}
+              onSetStars={onSetStars}
+              onToggleFavorite={onToggleFavorite}
+              onOpenRelink={onOpenRelink}
+              onRequestRemove={onRequestRemove}
+              onOpenBatchSync={onOpenBatchSync}
+              onOpenExport={onOpenExport}
+              onOpenImport={onOpenImport}
+              onThumbsVisible={handleThumbsVisible}
             />
           ) : (
             <ViewportCanvas
               activePhoto={activePhoto}
+              thumbUrl={activeThumbUrl}
               recipe={recipe}
               frame={frame}
               originalFrame={originalFrame}
@@ -1477,65 +1537,25 @@ export const App: React.FC = () => {
               zoomMode={zoomMode}
               zoomScale={zoomScale}
               pan={pan}
-              onZoomChange={(mode, scale, nextPan) => {
-                setZoomMode(mode);
-                setZoomScale(scale);
-                setPan(nextPan);
-              }}
-              onSampleEyedropper={handleSampleEyedropper}
-              onCommitCrop={(crop) => {
-                const next: Recipe = {
-                  ...recipe,
-                  geometry: { ...recipe.geometry, crop },
-                };
-                void handleCommitRecipe(next, "Recorte");
-              }}
-              onDetectObjectBox={handleDetectObjectBox}
-              onUpdateActiveMaskPreview={(nextMask) => {
-                handlePreviewRecipe({
-                  ...recipe,
-                  masks: recipe.masks.map((m) => (m.id === nextMask.id ? nextMask : m)),
-                });
-              }}
-              onCommitActiveMask={(nextMask, lbl) => {
-                void handleCommitRecipe(
-                  {
-                    ...recipe,
-                    masks: recipe.masks.map((m) => (m.id === nextMask.id ? nextMask : m)),
-                  },
-                  lbl
-                );
-              }}
-              onAppendBrushStroke={handleAppendBrushStroke}
-              onToggleCropMode={() => {
-                const next = !cropModeActive;
-                setCropModeActive(next);
-                setActiveToolTab(next ? "crop" : "edit");
-              }}
-              onToggleMasksTab={() => handleSelectToolTab(activeToolTab === "masks" ? "edit" : "masks")}
-              onToggleEyedropper={() => setEyedropperActive((v) => !v)}
-              onRotate90={() => {
-                const next: Recipe = {
-                  ...recipe,
-                  geometry: {
-                    ...recipe.geometry,
-                    rotate_90_steps: (recipe.geometry.rotate_90_steps + 1) % 4,
-                  },
-                };
-                void handleCommitRecipe(next, "Girar 90° horario");
-              }}
-              onSetStars={(s) => activePhoto && void handleSetStars(activePhoto.id, s)}
-              onToggleFavorite={() =>
-                activePhoto && void handleToggleFavorite(activePhoto.id, !activePhoto.is_favorite)
-              }
-              onOpenRelink={(p) => setRelinkTarget(p)}
-              onOpenBatchSync={(trigger) => {
-                lastFocusTriggerRef.current = trigger;
-                setShowBatchSync(true);
-              }}
+              onZoomChange={onZoomChange}
+              onViewScaleChange={setViewScale}
+              onSampleEyedropper={onSampleEyedropper}
+              onCommitCrop={onCommitCrop}
+              onDetectObjectBox={onDetectObjectBox}
+              onUpdateActiveMaskPreview={onUpdateActiveMaskPreview}
+              onCommitActiveMask={onCommitActiveMask}
+              onAppendBrushStroke={onAppendBrushStroke}
+              onToggleCropMode={onToggleCropTab}
+              onToggleMasksTab={onToggleMasksTab}
+              onToggleEyedropper={onToggleEyedropper}
+              onRotate90={onRotate90}
+              onSetStars={onSetActiveStars}
+              onToggleFavorite={onToggleActiveFavorite}
+              onOpenRelink={onOpenRelink}
+              onOpenBatchSync={onOpenBatchSync}
               selectedCount={selectedIds.length}
               panels={panels}
-              onTogglePanel={(which) => setPanels((p) => ({ ...p, [which]: !p[which] }))}
+              onTogglePanel={onTogglePanel}
             />
           )}
         </div>
@@ -1546,51 +1566,40 @@ export const App: React.FC = () => {
             recipe={recipe}
             histogram={frame?.header.histogram ?? null}
             activeToolTab={activeToolTab}
-            onSelectToolTab={handleSelectToolTab}
+            onSelectToolTab={onSelectToolTab}
             showClippingOverlay={showClippingOverlay}
-            onToggleClippingOverlay={() => setShowClippingOverlay((v) => !v)}
+            onToggleClippingOverlay={onToggleClippingOverlay}
             eyedropperActive={eyedropperActive}
-            onToggleEyedropper={() => setEyedropperActive((v) => !v)}
+            onToggleEyedropper={onToggleEyedropper}
             cropModeActive={cropModeActive}
-            onToggleCropMode={() => setCropModeActive((v) => !v)}
-            onInspect100={() => {
-              setActiveModule("develop");
-              setZoomMode("100");
-              setZoomScale(1.0);
-              setPan({ x: 0, y: 0 });
-            }}
-            onAutoTone={handleAutoTone}
+            onToggleCropMode={onToggleCropFrame}
+            onInspect100={onInspect100}
+            onAutoTone={onAutoTone}
             onPreviewRecipe={handlePreviewRecipe}
             onCommitRecipe={handleCommitRecipe}
             activeMaskId={activeMaskId}
             showMaskOverlay={showMaskOverlay}
-            detectingMask={detectingMask}
+            detectingMask={detectingStatus !== null}
             detectingStatus={detectingStatus}
             detectedLayers={detectedLayers}
             aiStatus={aiStatus}
             objectPickActive={objectPickActive}
             brushConfig={brushConfig}
             onSelectMask={setActiveMaskId}
-            onToggleMaskOverlay={() => setShowMaskOverlay((v) => !v)}
-            onDetectAllLayers={handleDetectAllLayers}
-            onAddDetectedLayer={handleAddDetectedLayer}
-            onAddAllDetectedLayers={handleAddAllDetectedLayers}
-            onCreateAutoPerson={handleCreateAutoPerson}
-            onCreateAutoSubject={handleCreateAutoSubject}
-            onCreateAutoSky={handleCreateAutoSky}
-            onToggleObjectPick={() => {
-              setObjectPickActive((v) => !v);
-              setBrushConfig((c) => ({ ...c, active: false }));
-            }}
-            onCreateRadial={() => void handleCreateParametricMask("radial")}
-            onCreateLinear={() => void handleCreateParametricMask("linear")}
-            onCreateBrush={() => void handleCreateParametricMask("brush")}
-            onCreateLuminance={() => void handleCreateParametricMask("luminance")}
-            onRedetectMask={handleRedetectMask}
-            onChangeBrushConfig={(cfg) => {
-              setBrushConfig(cfg);
-              if (cfg.active) setObjectPickActive(false);
-            }}
+            onToggleMaskOverlay={onToggleMaskOverlay}
+            onDetectAllLayers={onDetectAllLayers}
+            onAddDetectedLayer={onAddDetectedLayer}
+            onAddAllDetectedLayers={onAddAllDetectedLayers}
+            onCreateAutoPerson={onCreateAutoPerson}
+            onCreateAutoSubject={onCreateAutoSubject}
+            onCreateAutoSky={onCreateAutoSky}
+            onToggleObjectPick={onToggleObjectPick}
+            onCreateRadial={onCreateRadial}
+            onCreateLinear={onCreateLinear}
+            onCreateBrush={onCreateBrush}
+            onCreateLuminance={onCreateLuminance}
+            onRedetectMask={onRedetectMask}
+            onChangeBrushConfig={onChangeBrushConfig}
           />
         )}
       </main>
@@ -1604,7 +1613,8 @@ export const App: React.FC = () => {
           thumbUrls={thumbUrls}
           filter={filter}
           onChangeFilter={setFilter}
-          onSelectPhoto={handleSelectPhoto}
+          onSelectPhoto={onSelectPhoto}
+          onThumbsVisible={handleThumbsVisible}
         />
       )}
 
@@ -1644,7 +1654,7 @@ export const App: React.FC = () => {
       {showBatchSync && activePhoto && (
         <BatchSyncDialog
           sourcePhoto={activePhoto}
-          targetPhotos={exportTargetPhotos}
+          targetPhotos={batchTargets}
           onClose={() => {
             setShowBatchSync(false);
             restoreFocus();
@@ -1663,8 +1673,9 @@ export const App: React.FC = () => {
           onRelinked={async (updated) => {
             setRelinkTarget(null);
             restoreFocus();
-            await refreshCatalog(filter);
-            void loadThumbnail(updated.id);
+            await refreshCatalog();
+            requestThumbs([updated.id], true);
+            if (updated.id === activePhotoIdRef.current) setReloadTick((t) => t + 1);
             pushToast(`Original «${updated.file_name}» vinculado conservando ajustes y estrellas.`);
           }}
         />
@@ -1674,14 +1685,10 @@ export const App: React.FC = () => {
         <PreferencesDialog
           useMonitorIcc={useMonitorIcc}
           onToggleMonitorIcc={setUseMonitorIcc}
-          onEngineUpdated={() => {
-            if (activePhoto && !activePhoto.is_missing) {
-              requestRender(activePhoto.id, recipe, { reduced: false });
-            }
-          }}
+          onEngineUpdated={() => setRenderTick((t) => t + 1)}
           onCachePurged={() => {
-            setThumbUrls({});
-            void refreshCatalog(filter);
+            // Thumbnails on screen live in memory; the ones on disk are rebuilt when needed.
+            void refreshCatalog();
           }}
           onClose={() => {
             setShowPreferences(false);
@@ -1706,7 +1713,7 @@ export const App: React.FC = () => {
             restoreFocus();
             try {
               await backend.removePhotos(ids);
-              await refreshCatalog(filter);
+              await refreshCatalog();
               pushToast(`${ids.length} elemento(s) quitados del catálogo. Originales intactos.`);
             } catch (err) {
               pushToast(String(err), "error");

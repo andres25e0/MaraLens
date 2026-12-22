@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use rayon::prelude::*;
@@ -13,7 +14,8 @@ use crate::masks::{apply_mask_local_pixel, MaskLocalParams};
 use crate::recipe::{ColorGradingWheel, CurvePoint, Recipe};
 
 pub use crate::geometry::{
-    apply_exif_orientation, apply_geometry, downscale_linear, ViewportPhotoMapper,
+    apply_exif_orientation, apply_geometry, apply_geometry_and_scale, downscale_linear,
+    geometry_output_dims, into_exif_oriented, prepare_source, PreparedSource, ViewportPhotoMapper,
 };
 pub use crate::masks::{evaluate_mask_alpha, evaluate_mask_alpha_for_viewport};
 
@@ -1015,8 +1017,8 @@ fn apply_detail_region(
         let radius: isize = 2;
 
         let mut dst = vec![0.0_f32; w * h * 3];
-        for y in 0..h {
-            for x in 0..w {
+        dst.par_chunks_mut(w * 3).enumerate().for_each(|(y, out_row)| {
+            for (x, out_px) in out_row.chunks_exact_mut(3).enumerate() {
                 let ci = (y * w + x) * 3;
                 let cr = rgb[ci];
                 let cg = rgb[ci + 1];
@@ -1053,18 +1055,18 @@ fn apply_detail_region(
                 let fg = sum_g * inv_w;
                 let fb = sum_b * inv_w;
 
-                dst[ci] = cr + (fr - cr) * strength;
-                dst[ci + 1] = cg + (fg - cg) * strength;
-                dst[ci + 2] = cb + (fb - cb) * strength;
+                out_px[0] = cr + (fr - cr) * strength;
+                out_px[1] = cg + (fg - cg) * strength;
+                out_px[2] = cb + (fb - cb) * strength;
             }
-        }
-        dst
+        });
+        Cow::Owned(dst)
     } else {
-        rgb.to_vec()
+        Cow::Borrowed(rgb)
     };
 
     if sharpening <= 1e-5 {
-        return after_nr;
+        return after_nr.into_owned();
     }
 
     let amount = (sharpening / 100.0) * 1.5;
@@ -1082,9 +1084,9 @@ fn apply_detail_region(
     }
 
     let mut tmp = vec![0.0_f32; w * h * 3];
-    for y in 0..h {
+    tmp.par_chunks_mut(w * 3).enumerate().for_each(|(y, out_row)| {
         let row = y * w;
-        for x in 0..w {
+        for (x, out_px) in out_row.chunks_exact_mut(3).enumerate() {
             let mut sr = 0.0_f32;
             let mut sg = 0.0_f32;
             let mut sb = 0.0_f32;
@@ -1096,16 +1098,15 @@ fn apply_detail_region(
                 sg += after_nr[si + 1] * kw;
                 sb += after_nr[si + 2] * kw;
             }
-            let di = (row + x) * 3;
-            tmp[di] = sr;
-            tmp[di + 1] = sg;
-            tmp[di + 2] = sb;
+            out_px[0] = sr;
+            out_px[1] = sg;
+            out_px[2] = sb;
         }
-    }
+    });
 
     let mut out = vec![0.0_f32; w * h * 3];
-    for y in 0..h {
-        for x in 0..w {
+    out.par_chunks_mut(w * 3).enumerate().for_each(|(y, out_row)| {
+        for (x, out_px) in out_row.chunks_exact_mut(3).enumerate() {
             let mut br = 0.0_f32;
             let mut bg = 0.0_f32;
             let mut bb = 0.0_f32;
@@ -1118,11 +1119,11 @@ fn apply_detail_region(
                 bb += tmp[si + 2] * kw;
             }
             let idx = (y * w + x) * 3;
-            out[idx] = after_nr[idx] + (after_nr[idx] - br) * amount;
-            out[idx + 1] = after_nr[idx + 1] + (after_nr[idx + 1] - bg) * amount;
-            out[idx + 2] = after_nr[idx + 2] + (after_nr[idx + 2] - bb) * amount;
+            out_px[0] = after_nr[idx] + (after_nr[idx] - br) * amount;
+            out_px[1] = after_nr[idx + 1] + (after_nr[idx + 1] - bg) * amount;
+            out_px[2] = after_nr[idx + 2] + (after_nr[idx + 2] - bb) * amount;
         }
-    }
+    });
 
     out
 }
@@ -1141,7 +1142,33 @@ pub fn process_prepared_linear_cpu_full(
     camera_archetype: CameraMakeArchetype,
     detected_color_space: DetectedColorSpace,
 ) -> ProcessedLinear {
-    let mut rgb = src_rgb.to_vec();
+    process_prepared_linear_owned(
+        w,
+        h,
+        src_rgb.to_vec(),
+        src_alpha.map(|a| a.to_vec()),
+        recipe,
+        tile_size,
+        overlay_mask_id,
+        base_photo_dims,
+        camera_archetype,
+        detected_color_space,
+    )
+}
+
+/// Same pipeline as [process_prepared_linear_cpu_full] working in place on buffers the caller gives up.
+fn process_prepared_linear_owned(
+    w: u32,
+    h: u32,
+    mut rgb: Vec<f32>,
+    alpha: Option<Vec<f32>>,
+    recipe: &Recipe,
+    tile_size: Option<u32>,
+    overlay_mask_id: Option<&str>,
+    base_photo_dims: Option<(u32, u32)>,
+    camera_archetype: CameraMakeArchetype,
+    detected_color_space: DetectedColorSpace,
+) -> ProcessedLinear {
     let wb_mul = wb_multipliers(recipe.white_balance.temperature, recipe.white_balance.tint);
     let exp_mul = 2.0_f32.powf(recipe.light.exposure);
     let master_lut = CurveLut::from_points(&recipe.curves.master);
@@ -1255,7 +1282,7 @@ pub fn process_prepared_linear_cpu_full(
         width: w,
         height: h,
         rgb: final_rgb,
-        alpha: src_alpha.map(|a| a.to_vec()),
+        alpha,
         overlay_alpha,
     }
 }
@@ -1312,24 +1339,16 @@ pub fn process_linear_cpu(
     max_long_edge: Option<u32>,
     tile_size: Option<u32>,
 ) -> ProcessedLinear {
-    let oriented = apply_exif_orientation(source);
-    let base_dims = Some((oriented.width, oriented.height));
-    let (gw, gh, g_rgb, g_alpha) = apply_geometry(&oriented, &recipe.geometry);
-
-    let (w, h, rgb, alpha) = match max_long_edge {
-        Some(limit) => downscale_linear(gw, gh, &g_rgb, g_alpha.as_deref(), limit),
-        None => (gw, gh, g_rgb, g_alpha),
-    };
-
-    process_prepared_linear_cpu_full(
-        w,
-        h,
-        &rgb,
-        alpha.as_deref(),
+    let prepared = prepare_source(source, &recipe.geometry, max_long_edge);
+    process_prepared_linear_owned(
+        prepared.width,
+        prepared.height,
+        prepared.rgb,
+        prepared.alpha,
         recipe,
         tile_size,
         None,
-        base_dims,
+        Some(prepared.base_dims),
         source.metadata.camera_archetype,
         source.metadata.detected_color_space,
     )
@@ -1348,156 +1367,95 @@ pub fn finalize_rgba8_and_histogram(
     let use_fast_srgb_lut =
         options.target_icc.is_none() && options.output_profile == OutputColorProfile::Srgb;
 
-    let (red_bins, green_bins, blue_bins, luma_bins, shadow_clipped, highlight_clipped) =
-        if use_fast_srgb_lut {
-            let lut = srgb_u8_lut();
-            let alpha_slice = processed.alpha.as_deref();
-            let overlay_slice = processed.overlay_alpha.as_deref();
-            let src_rgb = &processed.rgb;
+    // sRGB output quantizes straight through the LUT; any other profile is color-managed first.
+    let lut = srgb_u8_lut();
+    let encoded_rgb = (!use_fast_srgb_lut).then(|| {
+        convert_linear_srgb_to_output_rgb_f32(
+            &processed.rgb,
+            options.target_icc.as_deref(),
+            options.output_profile,
+        )
+    });
+    let encoded_slice = encoded_rgb.as_deref();
+    let src_rgb = &processed.rgb;
+    let alpha_slice = processed.alpha.as_deref();
+    let overlay_slice = processed.overlay_alpha.as_deref();
+    let output_u8 = |i: usize| -> u8 {
+        match encoded_slice {
+            Some(encoded) => (encoded[i].clamp(0.0, 1.0) * 255.0).round() as u8,
+            None => fast_linear_to_srgb_u8(src_rgb[i], lut),
+        }
+    };
 
-            // Parallel row-block conversion + thread-local histogram accumulation
-            const CHUNK_PX: usize = 8192;
-            let partials: Vec<([u32; 256], [u32; 256], [u32; 256], [u32; 256], u64, u64)> = rgba8
-                .par_chunks_mut(CHUNK_PX * 4)
-                .enumerate()
-                .map(|(chunk_idx, out_chunk)| {
-                    let start_px = chunk_idx * CHUNK_PX;
-                    let count = out_chunk.len() / 4;
-                    let mut rb = [0u32; 256];
-                    let mut gb = [0u32; 256];
-                    let mut bb = [0u32; 256];
-                    let mut lb = [0u32; 256];
-                    let mut sh_clip = 0u64;
-                    let mut hi_clip = 0u64;
+    // Parallel row-block conversion + thread-local histogram accumulation
+    const CHUNK_PX: usize = 8192;
+    let partials: Vec<([u32; 256], [u32; 256], [u32; 256], [u32; 256], u64, u64)> = rgba8
+        .par_chunks_mut(CHUNK_PX * 4)
+        .enumerate()
+        .map(|(chunk_idx, out_chunk)| {
+            let start_px = chunk_idx * CHUNK_PX;
+            let mut rb = [0u32; 256];
+            let mut gb = [0u32; 256];
+            let mut bb = [0u32; 256];
+            let mut lb = [0u32; 256];
+            let mut sh_clip = 0u64;
+            let mut hi_clip = 0u64;
 
-                    for local in 0..count {
-                        let i = start_px + local;
-                        let r = fast_linear_to_srgb_u8(src_rgb[i * 3], lut);
-                        let g = fast_linear_to_srgb_u8(src_rgb[i * 3 + 1], lut);
-                        let b = fast_linear_to_srgb_u8(src_rgb[i * 3 + 2], lut);
-                        let a = alpha_slice
-                            .map(|al| (al[i].clamp(0.0, 1.0) * 255.0).round() as u8)
-                            .unwrap_or(255);
-
-                        rb[r as usize] += 1;
-                        gb[g as usize] += 1;
-                        bb[b as usize] += 1;
-                        let luma = ((54u32 * r as u32 + 183u32 * g as u32 + 19u32 * b as u32) >> 8)
-                            as usize;
-                        lb[luma] += 1;
-                        if r == 0 && g == 0 && b == 0 {
-                            sh_clip += 1;
-                        }
-                        if r == 255 || g == 255 || b == 255 {
-                            hi_clip += 1;
-                        }
-
-                        // Apply optional Lightroom Rubylith red mask overlay AFTER histogram measurement
-                        if let Some(ov) = overlay_slice {
-                            let m = ov[i];
-                            if m > 0.01 {
-                                let blend = m * 0.48;
-                                out_chunk[local * 4] =
-                                    ((r as f32) * (1.0 - blend) + 235.0 * blend) as u8;
-                                out_chunk[local * 4 + 1] =
-                                    ((g as f32) * (1.0 - blend) + 42.0 * blend) as u8;
-                                out_chunk[local * 4 + 2] =
-                                    ((b as f32) * (1.0 - blend) + 42.0 * blend) as u8;
-                                out_chunk[local * 4 + 3] = a;
-                                continue;
-                            }
-                        }
-
-                        out_chunk[local * 4] = r;
-                        out_chunk[local * 4 + 1] = g;
-                        out_chunk[local * 4 + 2] = b;
-                        out_chunk[local * 4 + 3] = a;
-                    }
-                    (rb, gb, bb, lb, sh_clip, hi_clip)
-                })
-                .collect();
-
-            let mut red_bins = vec![0u32; 256];
-            let mut green_bins = vec![0u32; 256];
-            let mut blue_bins = vec![0u32; 256];
-            let mut luma_bins = vec![0u32; 256];
-            let mut sh_total = 0u64;
-            let mut hi_total = 0u64;
-            for (rb, gb, bb, lb, sc, hc) in partials {
-                for i in 0..256 {
-                    red_bins[i] += rb[i];
-                    green_bins[i] += gb[i];
-                    blue_bins[i] += bb[i];
-                    luma_bins[i] += lb[i];
-                }
-                sh_total += sc;
-                hi_total += hc;
-            }
-            (red_bins, green_bins, blue_bins, luma_bins, sh_total, hi_total)
-        } else {
-            let encoded_rgb = convert_linear_srgb_to_output_rgb_f32(
-                &processed.rgb,
-                options.target_icc.as_deref(),
-                options.output_profile,
-            );
-            let mut red_bins = vec![0u32; 256];
-            let mut green_bins = vec![0u32; 256];
-            let mut blue_bins = vec![0u32; 256];
-            let mut luma_bins = vec![0u32; 256];
-            let mut shadow_clipped: u64 = 0;
-            let mut highlight_clipped: u64 = 0;
-            let overlay_slice = processed.overlay_alpha.as_deref();
-
-            for i in 0..px_count {
-                let r = (encoded_rgb[i * 3].clamp(0.0, 1.0) * 255.0).round() as u8;
-                let g = (encoded_rgb[i * 3 + 1].clamp(0.0, 1.0) * 255.0).round() as u8;
-                let b = (encoded_rgb[i * 3 + 2].clamp(0.0, 1.0) * 255.0).round() as u8;
-                let a = processed
-                    .alpha
-                    .as_ref()
+            for (local, out_px) in out_chunk.chunks_exact_mut(4).enumerate() {
+                let i = start_px + local;
+                let r = output_u8(i * 3);
+                let g = output_u8(i * 3 + 1);
+                let b = output_u8(i * 3 + 2);
+                let a = alpha_slice
                     .map(|al| (al[i].clamp(0.0, 1.0) * 255.0).round() as u8)
                     .unwrap_or(255);
 
-                red_bins[r as usize] += 1;
-                green_bins[g as usize] += 1;
-                blue_bins[b as usize] += 1;
-                let luma = (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32)
-                    .round()
-                    .clamp(0.0, 255.0) as usize;
-                luma_bins[luma] += 1;
-
+                rb[r as usize] += 1;
+                gb[g as usize] += 1;
+                bb[b as usize] += 1;
+                let luma = ((54u32 * r as u32 + 183u32 * g as u32 + 19u32 * b as u32) >> 8) as usize;
+                lb[luma] += 1;
                 if r == 0 && g == 0 && b == 0 {
-                    shadow_clipped += 1;
+                    sh_clip += 1;
                 }
                 if r == 255 || g == 255 || b == 255 {
-                    highlight_clipped += 1;
+                    hi_clip += 1;
                 }
 
-                if let Some(ov) = overlay_slice {
-                    let m = ov[i];
-                    if m > 0.01 {
-                        let blend = m * 0.48;
-                        rgba8[i * 4] = ((r as f32) * (1.0 - blend) + 235.0 * blend) as u8;
-                        rgba8[i * 4 + 1] = ((g as f32) * (1.0 - blend) + 42.0 * blend) as u8;
-                        rgba8[i * 4 + 2] = ((b as f32) * (1.0 - blend) + 42.0 * blend) as u8;
-                        rgba8[i * 4 + 3] = a;
-                        continue;
-                    }
+                // Optional Lightroom Rubylith red mask overlay, applied AFTER histogram measurement
+                let m = overlay_slice.map(|ov| ov[i]).unwrap_or(0.0);
+                if m > 0.01 {
+                    let blend = m * 0.48;
+                    out_px[0] = ((r as f32) * (1.0 - blend) + 235.0 * blend) as u8;
+                    out_px[1] = ((g as f32) * (1.0 - blend) + 42.0 * blend) as u8;
+                    out_px[2] = ((b as f32) * (1.0 - blend) + 42.0 * blend) as u8;
+                } else {
+                    out_px[0] = r;
+                    out_px[1] = g;
+                    out_px[2] = b;
                 }
-                rgba8[i * 4] = r;
-                rgba8[i * 4 + 1] = g;
-                rgba8[i * 4 + 2] = b;
-                rgba8[i * 4 + 3] = a;
+                out_px[3] = a;
             }
-            (
-                red_bins,
-                green_bins,
-                blue_bins,
-                luma_bins,
-                shadow_clipped,
-                highlight_clipped,
-            )
-        };
+            (rb, gb, bb, lb, sh_clip, hi_clip)
+        })
+        .collect();
+
+    let mut red_bins = vec![0u32; 256];
+    let mut green_bins = vec![0u32; 256];
+    let mut blue_bins = vec![0u32; 256];
+    let mut luma_bins = vec![0u32; 256];
+    let mut shadow_clipped = 0u64;
+    let mut highlight_clipped = 0u64;
+    for (rb, gb, bb, lb, sc, hc) in partials {
+        for i in 0..256 {
+            red_bins[i] += rb[i];
+            green_bins[i] += gb[i];
+            blue_bins[i] += bb[i];
+            luma_bins[i] += lb[i];
+        }
+        shadow_clipped += sc;
+        highlight_clipped += hc;
+    }
 
     RenderedFrame {
         width: processed.width,
@@ -1525,9 +1483,8 @@ pub fn sample_linear_patch_for_wb(
     norm_x: f32,
     norm_y: f32,
 ) -> [f32; 3] {
-    let oriented = apply_exif_orientation(source);
-    let (w, h, rgb, _) = apply_geometry(&oriented, &recipe.geometry);
-    sample_patch_from_rgb(w, h, &rgb, norm_x, norm_y)
+    let prepared = prepare_source(source, &recipe.geometry, None);
+    sample_patch_from_rgb(prepared.width, prepared.height, &prepared.rgb, norm_x, norm_y)
 }
 
 pub fn sample_patch_from_rgb(
@@ -1564,13 +1521,7 @@ pub fn sample_patch_from_rgb(
 /// Convenience full CPU render returning RGBA8 + 256-bin histogram.
 pub fn render_cpu(source: &LinearImage, recipe: &Recipe, options: &RenderOptions) -> RenderedFrame {
     let started = std::time::Instant::now();
-    let oriented = apply_exif_orientation(source);
-    let base_dims = Some((oriented.width, oriented.height));
-    let (gw, gh, g_rgb, g_alpha) = apply_geometry(&oriented, &recipe.geometry);
-    let (w, h, rgb, alpha) = match options.max_long_edge {
-        Some(limit) => downscale_linear(gw, gh, &g_rgb, g_alpha.as_deref(), limit),
-        None => (gw, gh, g_rgb, g_alpha),
-    };
+    let prepared = prepare_source(source, &recipe.geometry, options.max_long_edge);
     let archetype = if options.camera_archetype != CameraMakeArchetype::Generic {
         options.camera_archetype
     } else {
@@ -1581,15 +1532,15 @@ pub fn render_cpu(source: &LinearImage, recipe: &Recipe, options: &RenderOptions
     } else {
         source.metadata.detected_color_space
     };
-    let processed = process_prepared_linear_cpu_full(
-        w,
-        h,
-        &rgb,
-        alpha.as_deref(),
+    let processed = process_prepared_linear_owned(
+        prepared.width,
+        prepared.height,
+        prepared.rgb,
+        prepared.alpha,
         recipe,
         options.tile_size,
         options.overlay_mask_id.as_deref(),
-        base_dims,
+        Some(prepared.base_dims),
         archetype,
         cspace,
     );

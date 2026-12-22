@@ -36,6 +36,7 @@ pub struct DetectedLayer {
     pub coverage_pct: f32,
     pub width: u16,
     pub height: u16,
+    #[serde(with = "crate::recipe::mask_bytes")]
     pub alpha: Vec<u8>,
 }
 
@@ -1649,6 +1650,8 @@ pub fn discover_models_dir() -> PathBuf {
         if let Some(dir) = exe.parent() {
             candidates.push(dir.join("resources").join("models"));
             candidates.push(dir.join("models"));
+            // Running the copy of MaraLens.exe kept in the project folder
+            candidates.push(dir.join("src-tauri").join("resources").join("models"));
             // Running from target/release/maralens.exe inside workspace
             if let Some(root) = dir.parent().and_then(|p| p.parent()) {
                 candidates.push(root.join("src-tauri").join("resources").join("models"));

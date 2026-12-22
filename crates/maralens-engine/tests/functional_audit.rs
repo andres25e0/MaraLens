@@ -1,7 +1,7 @@
 //! Comprehensive Functional, AI Accuracy, Camera Color Scale & GPU Parity Audit for MaraLens.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use maralens_engine::{
     decode_to_linear, decode_to_linear_preview, inspect_photo, render_cpu, AiSegmentationEngine,
@@ -125,12 +125,11 @@ fn write_canon_adobe_rgb_r03_jpeg(path: &Path, fill_rgb: [u8; 3]) {
 
 #[test]
 fn real_photo_ai_models_and_layer_quality() {
-    let bench_dir = Path::new(
-        r"C:\Users\andre\.gemini\antigravity\brain\bfd9b5b1-6092-4473-9ee9-e262eff294f6\scratch\ai_bench",
-    );
-    if !bench_dir.exists() {
+    // Optional benchmark with real photos, which are not part of the repository.
+    let Some(bench_dir) = std::env::var_os("MARALENS_AI_BENCH_DIR").map(PathBuf::from) else {
+        println!("MARALENS_AI_BENCH_DIR is not set: skipping the real photo benchmark");
         return;
-    }
+    };
     let ai = AiSegmentationEngine::new(None);
     let st = ai.status();
     println!("AI Status: {:?}", st);

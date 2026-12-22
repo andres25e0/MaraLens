@@ -8,6 +8,42 @@ pub const RECIPE_SCHEMA_VERSION: u32 = 1;
 pub const PRESET_SCHEMA_VERSION: u32 = 1;
 pub const CURVE_INTERPOLATOR_VERSION: u32 = 1;
 
+/// Mask bitmaps travel with the recipe on every preview render. As base64 text they are about three
+/// times smaller, and far quicker to parse, than the JSON number arrays written by MaraLens 1.0.0,
+/// which are still accepted.
+pub(crate) mod mask_bytes {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use serde::{de, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct BytesVisitor;
+        impl<'de> de::Visitor<'de> for BytesVisitor {
+            type Value = Vec<u8>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("un mapa de máscara en base64 o una lista de bytes")
+            }
+
+            fn visit_str<E: de::Error>(self, text: &str) -> Result<Vec<u8>, E> {
+                STANDARD.decode(text).map_err(E::custom)
+            }
+
+            fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1 << 20));
+                while let Some(byte) = seq.next_element()? {
+                    out.push(byte);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_any(BytesVisitor)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdjustmentGroup {
@@ -438,6 +474,7 @@ pub enum MaskKind {
         refine_strokes: Vec<BrushStroke>,
         mask_width: u16,
         mask_height: u16,
+        #[serde(with = "mask_bytes")]
         mask_alpha: Vec<u8>,
     },
     AutoSubject {
@@ -447,6 +484,7 @@ pub enum MaskKind {
         refine_strokes: Vec<BrushStroke>,
         mask_width: u16,
         mask_height: u16,
+        #[serde(with = "mask_bytes")]
         mask_alpha: Vec<u8>,
     },
     AutoSky {
@@ -456,6 +494,7 @@ pub enum MaskKind {
         refine_strokes: Vec<BrushStroke>,
         mask_width: u16,
         mask_height: u16,
+        #[serde(with = "mask_bytes")]
         mask_alpha: Vec<u8>,
     },
     AutoObject {
@@ -469,6 +508,7 @@ pub enum MaskKind {
         refine_strokes: Vec<BrushStroke>,
         mask_width: u16,
         mask_height: u16,
+        #[serde(with = "mask_bytes")]
         mask_alpha: Vec<u8>,
     },
     AutoLayer {
@@ -479,6 +519,7 @@ pub enum MaskKind {
         refine_strokes: Vec<BrushStroke>,
         mask_width: u16,
         mask_height: u16,
+        #[serde(with = "mask_bytes")]
         mask_alpha: Vec<u8>,
     },
     LuminanceRange {
@@ -977,7 +1018,7 @@ impl PresetDocument {
             });
         }
         let clean_name = self.name.trim();
-        if clean_name.is_empty() || clean_name.len() > 120 {
+        if clean_name.is_empty() || clean_name.chars().count() > 120 {
             return Err(EngineError::InvalidRecipe {
                 detail: "El nombre del ajuste debe tener entre 1 y 120 caracteres".into(),
             });

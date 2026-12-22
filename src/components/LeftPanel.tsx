@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ChevronDown,
   ChevronRight,
@@ -24,8 +24,44 @@ import type {
   PhotoFilter,
   PhotoRecord,
   PresetRecord,
-  RevisionRecord,
+  RevisionSummary,
 } from "../types/maralens";
+import { useDeferred } from "../utils/hooks";
+
+/** Text filter that queries the catalog when the user pauses, not on every keystroke. */
+const FilterInput: React.FC<{
+  type: "search" | "text";
+  value: string;
+  placeholder: string;
+  label: string;
+  style?: React.CSSProperties;
+  onChange: (value: string) => void;
+}> = ({ type, value, placeholder, label, style, onChange }) => {
+  const [text, setText] = useState(value);
+  useEffect(() => setText(value), [value]);
+  const { schedule, flush } = useDeferred(() => {
+    if (text !== value) onChange(text);
+  }, 250);
+  return (
+    <input
+      type={type}
+      className="ml-input"
+      style={style}
+      placeholder={placeholder}
+      aria-label={label}
+      value={text}
+      onChange={(e) => {
+        setText(e.target.value);
+        schedule();
+      }}
+      onBlur={flush}
+      onKeyDown={(e) => {
+        e.stopPropagation();
+        if (e.key === "Enter") flush();
+      }}
+    />
+  );
+};
 
 interface LeftPanelProps {
   activePhoto: PhotoRecord | null;
@@ -49,7 +85,7 @@ interface LeftPanelProps {
   onExportPreset: (preset: PresetRecord) => void;
   onDeletePreset: (preset: PresetRecord) => void;
 
-  history: RevisionRecord[];
+  history: RevisionSummary[];
   onUndo: () => void;
   onRedo: () => void;
   onSelectRevision: (revId: string) => void;
@@ -337,30 +373,22 @@ export const LeftPanel: React.FC<LeftPanelProps> = React.memo(({
               </div>
             </div>
 
-            <input
+            <FilterInput
               type="search"
-              className="ml-input"
               placeholder="Buscar por nombre…"
-              aria-label="Filtrar fotografías por nombre"
+              label="Filtrar fotografías por nombre"
               value={filter.search_name ?? ""}
-              onChange={(e) =>
-                onChangeFilter({ ...filter, search_name: e.target.value || null })
-              }
-              onKeyDown={(e) => e.stopPropagation()}
+              onChange={(v) => onChangeFilter({ ...filter, search_name: v || null })}
             />
 
             <div style={{ display: "flex", gap: 6 }}>
-              <input
+              <FilterInput
                 type="text"
-                className="ml-input"
                 style={{ width: "50%" }}
                 placeholder="Fecha (AAAA-MM)"
-                aria-label="Filtrar por fecha (AAAA-MM)"
+                label="Filtrar por fecha (AAAA-MM)"
                 value={filter.date_prefix ?? ""}
-                onChange={(e) =>
-                  onChangeFilter({ ...filter, date_prefix: e.target.value || null })
-                }
-                onKeyDown={(e) => e.stopPropagation()}
+                onChange={(v) => onChangeFilter({ ...filter, date_prefix: v.trim() || null })}
               />
               <select
                 className="ml-select"
@@ -476,6 +504,7 @@ export const LeftPanel: React.FC<LeftPanelProps> = React.memo(({
                 <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 4, fontSize: 11 }}>
                   {(
                     [
+                      ["color_profile", "Perfil de color"],
                       ["light", "Luz"],
                       ["white_balance", "Bal. blancos"],
                       ["color", "Color"],

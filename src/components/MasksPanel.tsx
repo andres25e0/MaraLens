@@ -22,7 +22,6 @@ import {
 import {
   createDefaultMaskAdjustments,
   type AiEngineStatus,
-  type BrushStroke,
   type DetectedLayer,
   type MaskAdjustments,
   type MaskLayer,
@@ -128,8 +127,9 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
   };
 
   const handleDeleteMask = (id: string) => {
+    const idx = masks.findIndex((m) => m.id === id);
     const next = masks.filter((m) => m.id !== id);
-    onSelectMask(next[0]?.id ?? null);
+    if (id === activeMaskId) onSelectMask(next[Math.min(idx, next.length - 1)]?.id ?? null);
     onCommitMasks(next, "Eliminar máscara");
   };
 
@@ -143,6 +143,37 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
 
   const supportsBrush =
     activeMask && (activeMask.kind.type === "brush" || isAutoMask);
+
+  const strokeCount = !activeMask
+    ? 0
+    : activeMask.kind.type === "brush"
+      ? activeMask.kind.strokes.length
+      : "refine_strokes" in activeMask.kind
+        ? activeMask.kind.refine_strokes.length
+        : 0;
+
+  const undoLastStroke = (m: MaskLayer): MaskLayer => {
+    if (m.kind.type === "brush") {
+      return { ...m, kind: { ...m.kind, strokes: m.kind.strokes.slice(0, -1) } };
+    }
+    if ("refine_strokes" in m.kind) {
+      return { ...m, kind: { ...m.kind, refine_strokes: m.kind.refine_strokes.slice(0, -1) } };
+    }
+    return m;
+  };
+
+  /** Moving one end of the range past the other pushes it along, so min never exceeds max. */
+  const withLuma = (m: MaskLayer, end: "min" | "max", v: number): MaskLayer => {
+    if (m.kind.type !== "luminance_range") return m;
+    const { min_luma, max_luma } = m.kind;
+    return {
+      ...m,
+      kind:
+        end === "min"
+          ? { ...m.kind, min_luma: v, max_luma: Math.max(v, max_luma) }
+          : { ...m.kind, min_luma: Math.min(v, min_luma), max_luma: v },
+    };
+  };
 
   return (
     <div style={{ display: "flex", flexDirection: "column" }}>
@@ -479,6 +510,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
               </div>
 
               <DevelopSlider
+                disabled={disabled}
                 id="sl-mask-opacity"
                 label="Cantidad / Opacidad"
                 value={Math.round(activeMask.opacity * 100)}
@@ -503,6 +535,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
               {activeMask.kind.type === "radial" && (
                 <>
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-rad-feather"
                     label="Desvanecer borde"
                     value={activeMask.kind.feather}
@@ -534,6 +567,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                     }
                   />
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-rad-rot"
                     label="Ángulo"
                     value={activeMask.kind.rotation_deg}
@@ -579,6 +613,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
               {activeMask.kind.type === "luminance_range" && (
                 <>
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-lum-min"
                     label="Luminancia mínima"
                     value={Math.round(activeMask.kind.min_luma * 100)}
@@ -588,29 +623,19 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                     step={1}
                     unit="%"
                     onPreviewChange={(v) =>
-                      patchMask(
-                        activeMask.id,
-                        (m) =>
-                          m.kind.type === "luminance_range"
-                            ? { ...m, kind: { ...m.kind, min_luma: v / 100 } }
-                            : m,
-                        false,
-                        ""
-                      )
+                      patchMask(activeMask.id, (m) => withLuma(m, "min", v / 100), false, "")
                     }
                     onCommitChange={(v) =>
                       patchMask(
                         activeMask.id,
-                        (m) =>
-                          m.kind.type === "luminance_range"
-                            ? { ...m, kind: { ...m.kind, min_luma: v / 100 } }
-                            : m,
+                        (m) => withLuma(m, "min", v / 100),
                         true,
                         `Rango luminancia mín ${v}%`
                       )
                     }
                   />
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-lum-max"
                     label="Luminancia máxima"
                     value={Math.round(activeMask.kind.max_luma * 100)}
@@ -620,23 +645,12 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                     step={1}
                     unit="%"
                     onPreviewChange={(v) =>
-                      patchMask(
-                        activeMask.id,
-                        (m) =>
-                          m.kind.type === "luminance_range"
-                            ? { ...m, kind: { ...m.kind, max_luma: v / 100 } }
-                            : m,
-                        false,
-                        ""
-                      )
+                      patchMask(activeMask.id, (m) => withLuma(m, "max", v / 100), false, "")
                     }
                     onCommitChange={(v) =>
                       patchMask(
                         activeMask.id,
-                        (m) =>
-                          m.kind.type === "luminance_range"
-                            ? { ...m, kind: { ...m.kind, max_luma: v / 100 } }
-                            : m,
+                        (m) => withLuma(m, "max", v / 100),
                         true,
                         `Rango luminancia máx ${v}%`
                       )
@@ -651,6 +665,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 activeMask.kind.type === "auto_object") && (
                 <>
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-auto-sens"
                     label="Sensibilidad detección"
                     value={activeMask.kind.sensitivity}
@@ -684,6 +699,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                     }}
                   />
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-auto-feather"
                     label="Suavizado de bordes"
                     value={activeMask.kind.feather}
@@ -792,6 +808,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                   </div>
 
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-brush-size"
                     label="Tamaño pincel"
                     value={Math.round(brushConfig.radius * 100)}
@@ -808,6 +825,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                     }
                   />
                   <DevelopSlider
+                    disabled={disabled}
                     id="sl-brush-feather"
                     label="Suavidad pincel"
                     value={Math.round(brushConfig.feather * 100)}
@@ -826,30 +844,9 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                   <button
                     type="button"
                     className="ml-btn ml-btn-sm ml-btn-ghost"
+                    disabled={disabled || strokeCount === 0}
                     onClick={() =>
-                      patchMask(
-                        activeMask.id,
-                        (m) => {
-                          const clearStrokes = (arr: BrushStroke[]) =>
-                            arr.length > 0 ? arr.slice(0, -1) : arr;
-                          if (m.kind.type === "brush") {
-                            return { ...m, kind: { ...m.kind, strokes: clearStrokes(m.kind.strokes) } };
-                          }
-                          if (
-                            m.kind.type === "auto_subject" ||
-                            m.kind.type === "auto_sky" ||
-                            m.kind.type === "auto_object"
-                          ) {
-                            return {
-                              ...m,
-                              kind: { ...m.kind, refine_strokes: clearStrokes(m.kind.refine_strokes) },
-                            };
-                          }
-                          return m;
-                        },
-                        true,
-                        "Deshacer trazo de pincel"
-                      )
+                      patchMask(activeMask.id, undoLastStroke, true, "Deshacer trazo de pincel")
                     }
                   >
                     <RotateCcw size={11} />
@@ -884,6 +881,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
               </div>
 
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-exp"
                 label="Exposición"
                 value={activeMask.adjustments.exposure}
@@ -896,6 +894,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("exposure", v, true, `Máscara: Exposición ${v.toFixed(1)} EV`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-con"
                 label="Contraste"
                 value={activeMask.adjustments.contrast}
@@ -906,6 +905,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("contrast", v, true, `Máscara: Contraste ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-hi"
                 label="Luces"
                 value={activeMask.adjustments.highlights}
@@ -916,6 +916,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("highlights", v, true, `Máscara: Luces ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-sh"
                 label="Sombras"
                 value={activeMask.adjustments.shadows}
@@ -926,6 +927,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("shadows", v, true, `Máscara: Sombras ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-wh"
                 label="Blancos"
                 value={activeMask.adjustments.whites}
@@ -937,6 +939,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("whites", v, true, `Máscara: Blancos ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-bl"
                 label="Negros"
                 value={activeMask.adjustments.blacks}
@@ -947,6 +950,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("blacks", v, true, `Máscara: Negros ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-temp"
                 label="Temperatura"
                 value={activeMask.adjustments.temperature}
@@ -958,6 +962,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("temperature", v, true, `Máscara: Temperatura ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-tint"
                 label="Matiz"
                 value={activeMask.adjustments.tint}
@@ -969,6 +974,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("tint", v, true, `Máscara: Matiz ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-sat"
                 label="Saturación"
                 value={activeMask.adjustments.saturation}
@@ -979,6 +985,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("saturation", v, true, `Máscara: Saturación ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-vib"
                 label="Intensidad"
                 value={activeMask.adjustments.vibrance}
@@ -989,6 +996,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
                 onCommitChange={(v) => patchAdj("vibrance", v, true, `Máscara: Intensidad ${v}`)}
               />
               <DevelopSlider
+                disabled={disabled}
                 id="sl-m-clar"
                 label="Claridad"
                 value={activeMask.adjustments.clarity}

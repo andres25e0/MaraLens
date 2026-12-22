@@ -14,10 +14,11 @@ pub fn run() {
         .setup(|app| {
             // Store SQLite catalog & disposable cache in LocalAppData so uninstalling
             // never destroys the user's catalog or originals without permission (RNF15).
-            let data_dir = app
-                .path()
-                .app_local_data_dir()
-                .unwrap_or_else(|_| PathBuf::from(".maralens_data"));
+            // MARALENS_DATA_DIR selects another folder, to test without touching the real catalog.
+            let data_dir = std::env::var_os("MARALENS_DATA_DIR")
+                .map(PathBuf::from)
+                .or_else(|| app.path().app_local_data_dir().ok())
+                .unwrap_or_else(|| PathBuf::from(".maralens_data"));
             std::fs::create_dir_all(&data_dir)?;
 
             // Install a sanitized panic hook to aid local troubleshooting if anything unexpected ever happens
@@ -58,6 +59,7 @@ pub fn run() {
             commands::cancel_thumbnail_queue,
             commands::resume_thumbnail_queue,
             commands::list_photos,
+            commands::get_photo,
             commands::get_total_photo_count,
             commands::list_folders,
             commands::set_photo_stars,

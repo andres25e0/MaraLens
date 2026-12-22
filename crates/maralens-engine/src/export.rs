@@ -5,6 +5,7 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use tiff::encoder::colortype;
 use tiff::encoder::compression::Deflate;
@@ -182,13 +183,7 @@ pub fn preview_export_plan(
     tasks
         .iter()
         .map(|task| {
-            let base = sanitize_filename_stem(&task.original_stem);
-            let suffix = sanitize_filename_stem(&settings.name_suffix);
-            let base_stem = if suffix.is_empty() {
-                base
-            } else {
-                format!("{}{}", base, suffix)
-            };
+            let base_stem = planned_stem(&task.original_stem, &settings.name_suffix);
 
             let mut counter: u32 = 0;
             let (planned_filename, planned_full, collision_resolved) = loop {
@@ -344,13 +339,17 @@ pub fn export_single_atomic(
 
     // Decode & run exact deterministic linear pipeline (same as preview, RF12-RF28)
     let linear = decode_to_linear(&task.original_path)?;
-    let processed = process_linear_cpu(&linear, &task.recipe_snapshot, settings.max_long_edge, Some(512));
+    let mut processed =
+        process_linear_cpu(&linear, &task.recipe_snapshot, settings.max_long_edge, Some(512));
+    drop(linear);
 
     let encoded_rgb = convert_linear_srgb_to_output_rgb_f32(
         &processed.rgb,
         None,
         settings.output_profile,
     );
+    // Release the linear buffer before encoding: a 24 MP photo keeps ~290 MB alive otherwise.
+    processed.rgb = Vec::new();
     let icc_bytes = settings.output_profile.icc_bytes();
 
     // Temp file strictly in destination folder so rename is atomic on same filesystem (RF37)
@@ -430,27 +429,23 @@ fn write_jpeg_clean(
 ) -> EngineResult<()> {
     let w = u16::try_from(width).map_err(|_| EngineError::DimensionLimitExceeded { width, height })?;
     let h = u16::try_from(height).map_err(|_| EngineError::DimensionLimitExceeded { width, height })?;
-    let px_count = (width as usize) * (height as usize);
-    let mut rgb8 = Vec::with_capacity(px_count * 3);
-
-    let mr = matte_rgb[0] as f32 / 255.0;
-    let mg = matte_rgb[1] as f32 / 255.0;
-    let mb = matte_rgb[2] as f32 / 255.0;
-
-    for i in 0..px_count {
-        let mut r = encoded_rgb[i * 3].clamp(0.0, 1.0);
-        let mut g = encoded_rgb[i * 3 + 1].clamp(0.0, 1.0);
-        let mut b = encoded_rgb[i * 3 + 2].clamp(0.0, 1.0);
-        if let Some(a_slice) = alpha {
-            let a = a_slice[i].clamp(0.0, 1.0);
-            r = r * a + mr * (1.0 - a);
-            g = g * a + mg * (1.0 - a);
-            b = b * a + mb * (1.0 - a);
+    let rgb8 = match alpha {
+        None => quantize_u8(encoded_rgb),
+        Some(a_slice) => {
+            let matte = matte_rgb.map(|c| c as f32 / 255.0);
+            let mut out = vec![0u8; encoded_rgb.len()];
+            out.par_chunks_mut(3)
+                .zip(encoded_rgb.par_chunks(3))
+                .zip(a_slice.par_iter())
+                .for_each(|((dst, px), &a)| {
+                    let a = a.clamp(0.0, 1.0);
+                    for c in 0..3 {
+                        dst[c] = to_u8(px[c].clamp(0.0, 1.0) * a + matte[c] * (1.0 - a));
+                    }
+                });
+            out
         }
-        rgb8.push((r * 255.0).round() as u8);
-        rgb8.push((g * 255.0).round() as u8);
-        rgb8.push((b * 255.0).round() as u8);
-    }
+    };
 
     let file = File::create(path).map_err(EngineError::from_io)?;
     let mut writer = BufWriter::new(file);
@@ -488,7 +483,7 @@ fn write_tiff_16bit_lossless(
     icc_bytes: &[u8],
 ) -> EngineResult<()> {
     let rgb16: Vec<u16> = encoded_rgb
-        .iter()
+        .par_iter()
         .map(|&v| (v.clamp(0.0, 1.0) * 65535.0).round() as u16)
         .collect();
 
@@ -534,7 +529,6 @@ fn write_png_8bit(
     alpha: Option<&[f32]>,
     icc_bytes: &[u8],
 ) -> EngineResult<()> {
-    let px_count = (width as usize) * (height as usize);
     let file = File::create(path).map_err(EngineError::from_io)?;
     let mut writer = BufWriter::new(file);
     {
@@ -556,28 +550,26 @@ fn write_png_8bit(
             .write_header()
             .map_err(|e| EngineError::Io(e.to_string()))?;
 
-        if let Some(a_slice) = alpha {
-            let mut rgba8 = Vec::with_capacity(px_count * 4);
-            for i in 0..px_count {
-                rgba8.push((encoded_rgb[i * 3].clamp(0.0, 1.0) * 255.0).round() as u8);
-                rgba8.push((encoded_rgb[i * 3 + 1].clamp(0.0, 1.0) * 255.0).round() as u8);
-                rgba8.push((encoded_rgb[i * 3 + 2].clamp(0.0, 1.0) * 255.0).round() as u8);
-                rgba8.push((a_slice[i].clamp(0.0, 1.0) * 255.0).round() as u8);
+        let pixels = match alpha {
+            None => quantize_u8(encoded_rgb),
+            Some(a_slice) => {
+                let mut rgba8 = vec![0u8; a_slice.len() * 4];
+                rgba8
+                    .par_chunks_mut(4)
+                    .zip(encoded_rgb.par_chunks(3))
+                    .zip(a_slice.par_iter())
+                    .for_each(|((dst, px), &a)| {
+                        dst[0] = to_u8(px[0]);
+                        dst[1] = to_u8(px[1]);
+                        dst[2] = to_u8(px[2]);
+                        dst[3] = to_u8(a);
+                    });
+                rgba8
             }
-            png_writer
-                .write_image_data(&rgba8)
-                .map_err(|e| EngineError::Io(e.to_string()))?;
-        } else {
-            let mut rgb8 = Vec::with_capacity(px_count * 3);
-            for i in 0..px_count {
-                rgb8.push((encoded_rgb[i * 3].clamp(0.0, 1.0) * 255.0).round() as u8);
-                rgb8.push((encoded_rgb[i * 3 + 1].clamp(0.0, 1.0) * 255.0).round() as u8);
-                rgb8.push((encoded_rgb[i * 3 + 2].clamp(0.0, 1.0) * 255.0).round() as u8);
-            }
-            png_writer
-                .write_image_data(&rgb8)
-                .map_err(|e| EngineError::Io(e.to_string()))?;
-        }
+        };
+        png_writer
+            .write_image_data(&pixels)
+            .map_err(|e| EngineError::Io(e.to_string()))?;
     }
     writer.flush().map_err(EngineError::from_io)?;
     writer
@@ -629,15 +621,46 @@ fn validate_written_export(
     Ok(())
 }
 
-fn sanitize_filename_stem(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
+#[inline]
+fn to_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn quantize_u8(values: &[f32]) -> Vec<u8> {
+    values.par_iter().map(|&v| to_u8(v)).collect()
+}
+
+fn replace_forbidden_filename_chars(raw: &str) -> String {
+    raw.chars()
         .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0' => '_',
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() => '_',
             other => other,
         })
-        .collect();
-    let trimmed = cleaned.trim();
+        .collect()
+}
+
+/// Output file stem: original name + optional suffix, always valid as a Windows filename.
+fn planned_stem(original_stem: &str, name_suffix: &str) -> String {
+    let base = sanitize_filename_stem(original_stem);
+    if name_suffix.trim().is_empty() {
+        return base;
+    }
+    sanitize_filename_stem(&format!("{}{}", base, name_suffix))
+}
+
+fn sanitize_filename_stem(raw: &str) -> String {
+    let cleaned = replace_forbidden_filename_chars(raw);
+    // Windows silently drops trailing dots/spaces, which would make the planned name differ from the real one.
+    let trimmed = cleaned.trim_start().trim_end_matches([' ', '.']);
+    let device = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let is_reserved = matches!(device.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (device.len() == 4
+            && (device.starts_with("COM") || device.starts_with("LPT"))
+            && device.ends_with(|c: char| c.is_ascii_digit()));
+    if is_reserved {
+        return format!("_{}", trimmed);
+    }
     if trimmed.is_empty() {
         "foto".to_string()
     } else {

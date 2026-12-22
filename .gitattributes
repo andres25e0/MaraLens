@@ -1,0 +1,15 @@
+# Finales de línea uniformes en el repositorio
+* text=auto
+
+# Binarios: sin conversión ni diff
+*.onnx binary
+*.dll binary
+*.ico binary
+*.png binary
+*.pdf binary
+
+# Estadísticas de lenguajes de GitHub: solo cuenta el código escrito para MaraLens
+Cargo.lock linguist-generated
+package-lock.json linguist-generated
+src-tauri/resources/** linguist-vendored
+docs/** linguist-documentation

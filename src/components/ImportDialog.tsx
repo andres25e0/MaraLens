@@ -72,13 +72,21 @@ export const ImportDialog: React.FC<ImportDialogProps> = ({
   };
 
   const handlePickFiles = async () => {
-    const paths = await backend.pickImportFiles();
-    if (paths && paths.length > 0) await beginImportCheck(paths);
+    try {
+      const paths = await backend.pickImportFiles();
+      if (paths && paths.length > 0) await beginImportCheck(paths);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   const handlePickFolder = async () => {
-    const paths = await backend.pickImportFolder();
-    if (paths && paths.length > 0) await beginImportCheck(paths);
+    try {
+      const paths = await backend.pickImportFolder();
+      if (paths && paths.length > 0) await beginImportCheck(paths);
+    } catch (err) {
+      setErrorMsg(String(err));
+    }
   };
 
   return (

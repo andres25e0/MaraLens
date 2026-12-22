@@ -8,7 +8,7 @@ Guía arquitectónica y mapa completo de archivos para navegar, mantener y exten
 
 ```mermaid
 flowchart TD
-    subgraph UI["Frontend — React 18 + TypeScript + Vite (src/)"]
+    subgraph UI["Frontend — React 19 + TypeScript + Vite (src/)"]
         APP["App.tsx (Estado global, atajos, orquestación)"]
         VP["ViewportCanvas.tsx (Canvas Zero-Copy, Zoom 100%, Recorte, Handles Máscaras)"]
         RP["RightPanel.tsx (Histograma, Perfil Cámara, Luz, WB, Color, HSL, Calibración, Curvas)"]
@@ -99,7 +99,8 @@ flowchart LR
 | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) | Inventario de licencias de crates Rust, paquetes npm y modelos ONNX. |
 | [SHA256SUMS.txt](SHA256SUMS.txt) | Sumas criptográficas SHA-256 de `maralens.exe` y del instalador NSIS. |
 | [Cargo.toml](Cargo.toml) | Workspace Cargo (`maralens-engine` + `src-tauri`) y perfil `release` (`opt-level=3`, `lto="thin"`). |
-| [package.json](package.json) | Scripts de frontend (`dev`, `build`, `tauri`) y dependencias React/Vite/Lucide. |
+| [package.json](package.json) | Scripts (`dev`, `build`, `tauri` y `exe`, que deja `MaraLens.exe` en la carpeta principal mediante [scripts/build-exe.mjs](scripts/build-exe.mjs)) y dependencias React/Vite/Lucide. |
+| [.gitattributes](.gitattributes) | Finales de línea, archivos binarios y estadísticas de lenguajes de GitHub. |
 | [rust-toolchain.toml](rust-toolchain.toml) | Toolchain fijado `x86_64-pc-windows-msvc` para compilaciones reproducibles. |
 
 ---
@@ -125,6 +126,7 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [security.rs](crates/maralens-engine/src/security.rs) | Validación canónica de rutas autorizadas (`AuthorizedScope`) y detección de unidades extraíbles en Windows. |
 | [error.rs](crates/maralens-engine/src/error.rs) y [diagnostics.rs](crates/maralens-engine/src/diagnostics.rs) | Códigos de error estructurados y registro de diagnósticos sanitizados sin datos personales. |
 | [tests/functional_audit.rs](crates/maralens-engine/tests/functional_audit.rs) | Auditoría funcional completa: pruebas sobre fotografías reales (IA DETR/SAM/MODNet), escalas de color Display P3 / Adobe RGB, perfiles Canon/Sony/Apple y paridad CPU vs GPU WGSL. |
+| [tests/regressions.rs](crates/maralens-engine/tests/regressions.rs) | Pruebas de los fallos corregidos en la versión 1.1.0: importación, lotes, historial, geometría, máscaras y exportación. |
 
 ---
 
@@ -149,6 +151,7 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [src/types/maralens.ts](src/types/maralens.ts) | Contratos TypeScript espejados con Rust (`Recipe`, `CameraColorProfile`, `MaskLayer`, `PhotoRecord`, `hydrateRecipe`). |
 | [src/api/backend.ts](src/api/backend.ts) | Wrapper tipado sobre `invoke`, decodificador binario `ArrayBuffer → ImageData` y diálogos nativos. |
 | [src/utils/geometry.ts](src/utils/geometry.ts) | Espejo TypeScript de `ViewportPhotoMapper` para proyectar handles de máscaras y trazos de pincel bajo rotación/enderezado/recorte. |
+| [src/utils/hooks.ts](src/utils/hooks.ts) | Hooks compartidos: manejadores estables, acciones diferidas y carga de miniaturas solo cuando se ven. |
 | [src/utils/format.ts](src/utils/format.ts) | Etiquetas localizadas en español (grupos, perfiles de cámara, espacios de color, proporciones) e interpolador SVG de curvas. |
 | [src/components/ViewportCanvas.tsx](src/components/ViewportCanvas.tsx) | Lienzo interactivo Zero-Copy, zoom real 100 %, vista Antes/Después dividida, recorte interactivo, pincel, caja MobileSAM y manija de rotación directa en máscaras radiales. |
 | [src/components/RightPanel.tsx](src/components/RightPanel.tsx) | Panel de Revelado (`React.memo`): Histograma, **Selector de Perfil de Cámara y Escala de Color**, Luz, Balance de Blancos, Presencia, Color, Calibración RGB/Blancos, HSL 8 bandas, Gradación 3 vías, Curvas, Detalle y pestañas de Máscaras/Recorte. |

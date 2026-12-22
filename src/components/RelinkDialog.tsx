@@ -31,7 +31,10 @@ export const RelinkDialog: React.FC<RelinkDialogProps> = ({
   }, [onClose]);
 
   const handleChooseFile = async () => {
-    const picked = await backend.pickRelinkFile();
+    const picked = await backend.pickRelinkFile().catch((err) => {
+      setErrorMsg(String(err));
+      return null;
+    });
     if (!picked) return;
     setCandidatePath(picked);
     setMismatchWarning(null);

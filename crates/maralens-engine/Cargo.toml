@@ -11,6 +11,7 @@ gpu-wgpu = ["dep:wgpu", "dep:pollster", "dep:bytemuck"]
 ai-onnx = ["dep:ort"]
 
 [dependencies]
+base64 = "0.23"
 chrono = { version = "0.4", features = ["serde"] }
 image = { version = "0.25", default-features = false, features = [
     "jpeg",

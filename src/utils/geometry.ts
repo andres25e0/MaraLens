@@ -1,4 +1,4 @@
-import type { GeometrySettings } from "../types/maralens";
+import type { CropRect, GeometrySettings, PhotoRecord } from "../types/maralens";
 
 /**
  * Exact TypeScript mirror of Rust's `inscribed_crop_for_straighten` and `ViewportPhotoMapper`
@@ -88,8 +88,8 @@ export function createPhotoGeometryMapper(
   const effW = Math.max(0.01, Math.min(1 - effX, geom.crop.w * inW));
   const effH = Math.max(0.01, Math.min(1 - effY, geom.crop.h * inH));
 
-  const cropX0 = Math.round(effX * rw);
-  const cropY0 = Math.round(effY * rh);
+  const cropX0 = Math.min(rw - 1, Math.round(effX * rw));
+  const cropY0 = Math.min(rh - 1, Math.round(effY * rh));
   const outW = Math.max(1, Math.min(Math.max(1, rw - cropX0), Math.round(effW * rw)));
   const outH = Math.max(1, Math.min(Math.max(1, rh - cropY0), Math.round(effH * rh)));
 
@@ -168,5 +168,101 @@ export function createPhotoGeometryMapper(
     isIdentity,
     viewportToPhoto,
     photoToViewport,
+  };
+}
+
+/** Photo dimensions as displayed: EXIF orientations 5-8 swap the stored width and height. */
+export function orientedPhotoDims(photo: PhotoRecord): [number, number] {
+  return photo.orientation >= 5 && photo.orientation <= 8
+    ? [photo.height, photo.width]
+    : [photo.width, photo.height];
+}
+
+/**
+ * Full-size dimensions of the photo a frame was rendered from. Frames usually come from a 1600px
+ * preview; measuring zoom against the original keeps the picture the same size on screen whatever
+ * resolution is being shown.
+ */
+export function nominalBaseDims(
+  photo: PhotoRecord,
+  frameBaseW: number,
+  frameBaseH: number
+): [number, number] {
+  const frameLong = Math.max(1, frameBaseW, frameBaseH);
+  const scale = Math.max(photo.width, photo.height, frameLong) / frameLong;
+  return [
+    Math.max(1, Math.round(frameBaseW * scale)),
+    Math.max(1, Math.round(frameBaseH * scale)),
+  ];
+}
+
+/** Geometry without its crop: what the viewport shows while the crop frame is being edited. */
+export function uncroppedGeometry(geom: GeometrySettings): GeometrySettings {
+  return { ...geom, crop: { ...geom.crop, x: 0, y: 0, w: 1, h: 1 } };
+}
+
+const round6 = (v: number) => Number(v.toFixed(6));
+
+/** Rotates the photo by quarter turns keeping the same area of the picture inside the crop. */
+export function rotateGeometry90(geom: GeometrySettings, quarterTurns: number): GeometrySettings {
+  const turns = ((quarterTurns % 4) + 4) % 4;
+  let { x, y, w, h, aspect_portrait } = geom.crop;
+  for (let i = 0; i < turns; i++) {
+    [x, y, w, h] = [1 - y - h, x, h, w];
+    aspect_portrait = !aspect_portrait;
+  }
+  // "Original" already follows the rotated photo, so its orientation flag must not flip.
+  const followsPhoto = geom.crop.aspect_mode === "original";
+  return {
+    ...geom,
+    rotate_90_steps: (geom.rotate_90_steps + turns) % 4,
+    crop: {
+      ...geom.crop,
+      x: Math.max(0, round6(x)),
+      y: Math.max(0, round6(y)),
+      w: round6(w),
+      h: round6(h),
+      aspect_portrait: followsPhoto ? geom.crop.aspect_portrait : aspect_portrait,
+    },
+  };
+}
+
+export type CropCorner = "nw" | "ne" | "sw" | "se";
+
+const MIN_CROP = 0.05;
+
+/**
+ * Moves one corner of the crop by (dx, dy), all in normalized units, with the opposite corner fixed.
+ * `ratio` (normalized width / height) locks the proportion.
+ */
+export function resizeCrop(
+  orig: CropRect,
+  corner: CropCorner,
+  dx: number,
+  dy: number,
+  ratio: number | null
+): CropRect {
+  const west = corner.includes("w");
+  const north = corner.includes("n");
+  const maxW = west ? orig.x + orig.w : 1 - orig.x;
+  const maxH = north ? orig.y + orig.h : 1 - orig.y;
+  let w = orig.w + (west ? -dx : dx);
+  let h = orig.h + (north ? -dy : dy);
+
+  if (ratio === null) {
+    w = Math.max(MIN_CROP, Math.min(maxW, w));
+    h = Math.max(MIN_CROP, Math.min(maxH, h));
+  } else {
+    w = Math.max(w, h * ratio, MIN_CROP, MIN_CROP * ratio);
+    w = Math.min(w, maxW, maxH * ratio);
+    h = w / ratio;
+  }
+
+  return {
+    ...orig,
+    x: round6(west ? orig.x + orig.w - w : orig.x),
+    y: round6(north ? orig.y + orig.h - h : orig.y),
+    w: round6(w),
+    h: round6(h),
   };
 }

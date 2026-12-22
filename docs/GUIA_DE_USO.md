@@ -1,4 +1,4 @@
-# Guía de Uso — MaraLens v1.0
+# Guía de Uso — MaraLens v1.1
 
 Bienvenido a **MaraLens**, un editor fotográfico no destructivo, 100 % local y de código abierto (`GPL-3.0`) para **Windows 11 x64**. Esta guía explica cómo instalarlo, organizar tu biblioteca, revelar tus fotografías con perfiles de cámara y máscaras con IA local, y exportar resultados seguros sin alterar jamás tus archivos originales.
 
@@ -11,8 +11,8 @@ Bienvenido a **MaraLens**, un editor fotográfico no destructivo, 100 % local y 
 - **Conexión a internet:** **No requerida.** Todo el revelado, el catálogo SQLite y los modelos de inteligencia artificial corren 100 % en tu equipo.
 
 ### Formas de ejecutar MaraLens
-1. **Instalador de Windows (NSIS sin conexión):** ejecuta `MaraLens_1.0.0_x64-setup.exe` (incluye WebView2 offline).
-2. **Ejecutable directo:** ejecuta `maralens.exe` desde una carpeta con sus modelos `resources/models/` y `DirectML.dll`.
+1. **Ejecutable directo:** haz doble clic en `MaraLens.exe`, en la carpeta principal del proyecto. Si todavía no existe, créalo con `npm run exe`.
+2. **Instalador de Windows (NSIS sin conexión):** ejecuta `MaraLens_1.1.0_x64-setup.exe` (incluye WebView2 offline).
 3. **Desde el código fuente:** sigue los pasos de compilación en el [README principal](../README.md#compilación-y-pruebas-desde-el-código-fuente).
 
 > **Nota sobre Control Inteligente de Aplicaciones (Windows 11 Smart App Control):** las compilaciones locales no llevan firma digital comercial. Si Windows 11 tiene *Control Inteligente de Aplicaciones* activado y bloquea el binario compilado localmente, puedes revisarlo en *Seguridad de Windows → Control de aplicaciones y navegador → Control inteligente de aplicaciones*.

@@ -113,11 +113,8 @@ fn mask_alpha_cache_key(
             4u8.hash(&mut hasher);
             mask_width.hash(&mut hasher);
             mask_height.hash(&mut hasher);
-            mask_alpha.len().hash(&mut hasher);
-            let stride = (mask_alpha.len() / 256).max(1);
-            for &b in mask_alpha.iter().step_by(stride) {
-                b.hash(&mut hasher);
-            }
+            // Hash every byte: sampling a few would serve a stale mask after re-detecting a similar subject.
+            mask_alpha.hash(&mut hasher);
             hash_strokes(refine_strokes, &mut hasher);
         }
         MaskKind::LuminanceRange { .. } | MaskKind::ColorRange { .. } => return None,
@@ -463,6 +460,10 @@ fn rasterize_brush_strokes(alpha: &mut [f32], w: usize, h: usize, strokes: &[Bru
         let op = stroke.opacity.clamp(0.01, 1.0);
 
         let mut stamp = |cx: f32, cy: f32| {
+            // Strokes can run past the photo edge; skip stamps that do not touch it at all.
+            if !(cx + rad_px >= 0.0 && cy + rad_px >= 0.0 && cx - rad_px < wf && cy - rad_px < hf) {
+                return;
+            }
             let x0 = ((cx - rad_px).floor() as isize).max(0) as usize;
             let x1 = ((cx + rad_px).ceil() as isize).min(w as isize - 1) as usize;
             let y0 = ((cy - rad_px).floor() as isize).max(0) as usize;

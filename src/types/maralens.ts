@@ -158,6 +158,9 @@ export interface BrushStroke {
   erase: boolean;
 }
 
+/** Opaque to the UI: base64 text, or a byte list in recipes saved by MaraLens 1.0.0. */
+export type MaskBitmap = string | number[];
+
 export type MaskKind =
   | {
       type: "radial";
@@ -186,7 +189,7 @@ export type MaskKind =
       refine_strokes: BrushStroke[];
       mask_width: number;
       mask_height: number;
-      mask_alpha: number[];
+      mask_alpha: MaskBitmap;
     }
   | {
       type: "auto_subject";
@@ -195,7 +198,7 @@ export type MaskKind =
       refine_strokes: BrushStroke[];
       mask_width: number;
       mask_height: number;
-      mask_alpha: number[];
+      mask_alpha: MaskBitmap;
     }
   | {
       type: "auto_sky";
@@ -204,7 +207,7 @@ export type MaskKind =
       refine_strokes: BrushStroke[];
       mask_width: number;
       mask_height: number;
-      mask_alpha: number[];
+      mask_alpha: MaskBitmap;
     }
   | {
       type: "auto_object";
@@ -217,7 +220,7 @@ export type MaskKind =
       refine_strokes: BrushStroke[];
       mask_width: number;
       mask_height: number;
-      mask_alpha: number[];
+      mask_alpha: MaskBitmap;
     }
   | {
       type: "auto_layer";
@@ -226,7 +229,7 @@ export type MaskKind =
       refine_strokes: BrushStroke[];
       mask_width: number;
       mask_height: number;
-      mask_alpha: number[];
+      mask_alpha: MaskBitmap;
     }
   | {
       type: "luminance_range";
@@ -257,7 +260,8 @@ export interface MaskLayer {
 export interface DetectedMaskResponse {
   width: number;
   height: number;
-  alpha: number[];
+  alpha: MaskBitmap;
+  coverage_pct: number;
 }
 
 export interface DetectedLayer {
@@ -268,7 +272,7 @@ export interface DetectedLayer {
   coverage_pct: number;
   width: number;
   height: number;
-  alpha: number[];
+  alpha: MaskBitmap;
 }
 
 export interface SamPointPrompt {
@@ -397,15 +401,18 @@ export interface PhotoRecord {
   recommended_profile?: CameraColorProfile;
 }
 
-export interface RevisionRecord {
+export interface RevisionSummary {
   id: string;
   photo_id: string;
   number: number;
   label: string;
-  recipe: Recipe;
   engine_version: number;
   created_at: string;
   is_active: boolean;
+}
+
+export interface RevisionRecord extends RevisionSummary {
+  recipe: Recipe;
 }
 
 export interface FolderSummary {
@@ -477,13 +484,20 @@ export interface RenderFrameHeader {
 
 export interface DecodedRenderFrame {
   header: RenderFrameHeader;
-  rgba: Uint8ClampedArray;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
+  /** Geometry the frame was rendered with; it can lag behind the recipe being edited. */
+  geometry: GeometrySettings;
 }
 
 export interface BatchApplyResult {
   batch_op_id: string;
   affected_photo_ids: string[];
   groups: AdjustmentGroup[];
+}
+
+export interface BatchRevertResult {
+  reverted_photo_ids: string[];
+  skipped_photo_ids: string[];
 }
 
 export interface ExportSettings {
@@ -723,6 +737,9 @@ export function hydrateRecipe(raw: Partial<Recipe>): Recipe {
     masks: Array.isArray(raw.masks) ? raw.masks : [],
   };
 }
+
+/** The engine rejects recipes with more masks than this. */
+export const MAX_MASKS = 24;
 
 export function createDefaultFilter(): PhotoFilter {
   return {

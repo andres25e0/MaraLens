@@ -2,6 +2,7 @@ import React, { useMemo, useRef, useState } from "react";
 import { RotateCcw } from "lucide-react";
 import type { CurvePoint, HistogramData, ToneCurves } from "../types/maralens";
 import { evaluateCurveSpline } from "../utils/format";
+import { useDeferred } from "../utils/hooks";
 
 type CurveChannel = "master" | "red" | "green" | "blue";
 
@@ -32,11 +33,15 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
   onCommitCurves,
 }) => {
   const [channel, setChannel] = useState<CurveChannel>("master");
-  const [selectedIdx, setSelectedIdx] = useState<number | null>(null);
-  const [dragIdx, setDragIdx] = useState<number | null>(null);
+  const [selected, setSelectedIdx] = useState<number | null>(null);
+  const [dragged, setDragIdx] = useState<number | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
+  const movedRef = useRef(false);
 
   const points = curves[channel];
+  // Undo, presets or another photo can leave fewer points than when these were chosen.
+  const selectedIdx = selected !== null && selected < points.length ? selected : null;
+  const dragIdx = dragged !== null && dragged < points.length ? dragged : null;
 
   const splinePath = useMemo(() => {
     const samples = evaluateCurveSpline(points, 96);
@@ -71,6 +76,11 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
     return cmds.join(" ");
   }, [histogram, channel]);
 
+  const keyboardCommit = useDeferred(
+    () => onCommitCurves(curves, `Curva ${CHANNEL_META[channel].label}`),
+    400
+  );
+
   const updateChannel = (nextPts: CurvePoint[], commit: boolean, label?: string) => {
     const next: ToneCurves = {
       ...curves,
@@ -103,6 +113,7 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
     const hit = points.findIndex(
       (p) => Math.hypot(p.x - pt.x, p.y - pt.y) < 0.055
     );
+    movedRef.current = false;
     if (hit !== -1) {
       setSelectedIdx(hit);
       setDragIdx(hit);
@@ -120,6 +131,7 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
     setSelectedIdx(insertedIdx);
     setDragIdx(insertedIdx);
     e.currentTarget.setPointerCapture(e.pointerId);
+    movedRef.current = true;
     updateChannel(next, false);
   };
 
@@ -139,6 +151,7 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
       x: Number(clampedX.toFixed(4)),
       y: pt.y,
     };
+    movedRef.current = true;
     updateChannel(next, false);
   };
 
@@ -148,7 +161,8 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
-    updateChannel(points, true);
+    if (movedRef.current) updateChannel(points, true);
+    movedRef.current = false;
   };
 
   const removePointAt = (idx: number) => {
@@ -183,6 +197,7 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
               aria-selected={channel === ch}
               className={`ml-btn ml-btn-sm ${channel === ch ? "ml-btn-active" : "ml-btn-ghost"}`}
               onClick={() => {
+                keyboardCommit.flush();
                 setChannel(ch);
                 setSelectedIdx(null);
               }}
@@ -225,8 +240,10 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
         onPointerDown={handleSvgPointerDown}
         onPointerMove={handleSvgPointerMove}
         onPointerUp={handleSvgPointerUp}
+        onPointerCancel={handleSvgPointerUp}
+        onBlur={keyboardCommit.flush}
         onKeyDown={(e) => {
-          if (selectedIdx === null) return;
+          if (selectedIdx === null || disabled) return;
           if (e.key === "Delete" || e.key === "Backspace") {
             e.preventDefault();
             e.stopPropagation();
@@ -240,7 +257,8 @@ export const ToneCurveEditor: React.FC<ToneCurveEditorProps> = ({
               ...next[selectedIdx],
               y: Number(Math.max(0, Math.min(1, next[selectedIdx].y + delta)).toFixed(4)),
             };
-            updateChannel(next, true);
+            updateChannel(next, false);
+            keyboardCommit.schedule();
           }
         }}
       >

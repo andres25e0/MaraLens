@@ -1,17 +1,69 @@
 //! Non-destructive Image Geometry, EXIF Orientation, Linear Area Downscaling, and
 //! Invertible Viewport <-> Photo Coordinate Mapper for Photo-Space Masks (RF24, RF25, RF26).
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 
 use crate::decode::LinearImage;
 use crate::recipe::{inscribed_crop_for_straighten, GeometrySettings};
 
+fn needs_exif_orientation(img: &LinearImage) -> bool {
+    (2..=8).contains(&img.metadata.exif_orientation)
+}
+
+/// Same as [apply_exif_orientation] but consumes the image, so upright photos are never copied.
+pub fn into_exif_oriented(img: LinearImage) -> LinearImage {
+    if needs_exif_orientation(&img) {
+        apply_exif_orientation(&img)
+    } else {
+        img
+    }
+}
+
+/// Render input ready for the pixel pipeline: EXIF orientation, geometry and optional downscale applied.
+pub struct PreparedSource {
+    /// Dimensions of the upright photo before geometry (photo-space masks are anchored to these).
+    pub base_dims: (u32, u32),
+    pub width: u32,
+    pub height: u32,
+    pub rgb: Vec<f32>,
+    pub alpha: Option<Vec<f32>>,
+}
+
+/// Orientation + geometry + downscale with at most ONE full-size copy of the source buffers.
+pub fn prepare_source(
+    source: &LinearImage,
+    geom: &GeometrySettings,
+    max_long_edge: Option<u32>,
+) -> PreparedSource {
+    let oriented = if needs_exif_orientation(source) {
+        Cow::Owned(apply_exif_orientation(source))
+    } else {
+        Cow::Borrowed(source)
+    };
+    let base_dims = (oriented.width, oriented.height);
+    if let Some((width, height, rgb, alpha)) =
+        apply_geometry_and_scale(&oriented, geom, max_long_edge)
+    {
+        return PreparedSource { base_dims, width, height, rgb, alpha };
+    }
+    let img = oriented.into_owned();
+    PreparedSource {
+        base_dims,
+        width: img.width,
+        height: img.height,
+        rgb: img.rgb,
+        alpha: img.alpha,
+    }
+}
+
 /// Applies EXIF orientation (1..=8) once so the image is upright before any manual geometry (RF24).
 pub fn apply_exif_orientation(img: &LinearImage) -> LinearImage {
-    let orient = img.metadata.exif_orientation;
-    if orient <= 1 || orient > 8 {
+    if !needs_exif_orientation(img) {
         return img.clone();
     }
+    let orient = img.metadata.exif_orientation;
     let w = img.width as usize;
     let h = img.height as usize;
     let swapped = matches!(orient, 5 | 6 | 7 | 8);
@@ -19,27 +71,24 @@ pub fn apply_exif_orientation(img: &LinearImage) -> LinearImage {
     let mut rgb = vec![0.0_f32; out_w * out_h * 3];
     let mut alpha = img.alpha.as_ref().map(|_| vec![1.0_f32; out_w * out_h]);
 
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = match orient {
-                2 => (w - 1 - x, y),
-                3 => (w - 1 - x, h - 1 - y),
-                4 => (x, h - 1 - y),
-                5 => (y, x),
-                6 => (h - 1 - y, x),
-                7 => (h - 1 - y, w - 1 - x),
-                8 => (y, w - 1 - x),
-                _ => (x, y),
-            };
-            let s_idx = y * w + x;
-            let d_idx = dy * out_w + dx;
-            rgb[d_idx * 3] = img.rgb[s_idx * 3];
-            rgb[d_idx * 3 + 1] = img.rgb[s_idx * 3 + 1];
-            rgb[d_idx * 3 + 2] = img.rgb[s_idx * 3 + 2];
-            if let (Some(src_a), Some(dst_a)) = (&img.alpha, &mut alpha) {
-                dst_a[d_idx] = src_a[s_idx];
-            }
-        }
+    // For every OUTPUT pixel, compute which source pixel lands there (inverse of the EXIF transform),
+    // so rows can be filled independently in parallel.
+    let source_index = move |ox: usize, oy: usize| -> usize {
+        let (sx, sy) = match orient {
+            2 => (w - 1 - ox, oy),
+            3 => (w - 1 - ox, h - 1 - oy),
+            4 => (ox, h - 1 - oy),
+            5 => (oy, ox),
+            6 => (oy, h - 1 - ox),
+            7 => (w - 1 - oy, h - 1 - ox),
+            8 => (w - 1 - oy, ox),
+            _ => (ox, oy),
+        };
+        sy * w + sx
+    };
+    remap_rgb(&mut rgb, out_w, &img.rgb, source_index);
+    if let (Some(src_a), Some(dst_a)) = (&img.alpha, &mut alpha) {
+        remap_scalar(dst_a, out_w, src_a, source_index);
     }
 
     let mut meta = img.metadata.clone();
@@ -56,54 +105,144 @@ pub fn apply_exif_orientation(img: &LinearImage) -> LinearImage {
     }
 }
 
+fn remap_rgb<F>(dst: &mut [f32], out_w: usize, src: &[f32], source_index: F)
+where
+    F: Fn(usize, usize) -> usize + Sync,
+{
+    dst.par_chunks_mut(out_w * 3).enumerate().for_each(|(oy, row)| {
+        for (ox, px) in row.chunks_exact_mut(3).enumerate() {
+            let s = source_index(ox, oy) * 3;
+            px.copy_from_slice(&src[s..s + 3]);
+        }
+    });
+}
+
+fn remap_scalar<F>(dst: &mut [f32], out_w: usize, src: &[f32], source_index: F)
+where
+    F: Fn(usize, usize) -> usize + Sync,
+{
+    dst.par_chunks_mut(out_w).enumerate().for_each(|(oy, row)| {
+        for (ox, slot) in row.iter_mut().enumerate() {
+            *slot = src[source_index(ox, oy)];
+        }
+    });
+}
+
+/// Integer crop window (in rotated-photo pixels) that a `GeometrySettings` resolves to.
+/// Single source of truth for `apply_geometry`, `ViewportPhotoMapper` and `geometry_output_dims`.
+#[derive(Debug, Clone, Copy)]
+struct CropWindow {
+    rot_w: usize,
+    rot_h: usize,
+    x0: usize,
+    y0: usize,
+    out_w: usize,
+    out_h: usize,
+}
+
+fn resolve_crop_window(base_w: u32, base_h: u32, geom: &GeometrySettings) -> CropWindow {
+    let (rot_w, rot_h) = if geom.rotate_90_steps % 2 == 1 {
+        (base_h.max(1), base_w.max(1))
+    } else {
+        (base_w.max(1), base_h.max(1))
+    };
+    let (in_x, in_y, in_w, in_h) =
+        inscribed_crop_for_straighten(rot_w, rot_h, geom.straighten_deg);
+    // `1.0 - 0.99` is slightly below 0.01 in f32, and `clamp` panics when min > max.
+    let eff_x = (in_x + geom.crop.x * in_w).clamp(0.0, 0.99);
+    let eff_y = (in_y + geom.crop.y * in_h).clamp(0.0, 0.99);
+    let eff_w = (geom.crop.w * in_w).min(1.0 - eff_x).max(0.01);
+    let eff_h = (geom.crop.h * in_h).min(1.0 - eff_y).max(0.01);
+
+    let (rot_w, rot_h) = (rot_w as usize, rot_h as usize);
+    // On tiny images 0.99 * side can round up to `side`, which would start the crop outside the photo.
+    let x0 = ((eff_x as f64 * rot_w as f64).round() as usize).min(rot_w - 1);
+    let y0 = ((eff_y as f64 * rot_h as f64).round() as usize).min(rot_h - 1);
+    CropWindow {
+        rot_w,
+        rot_h,
+        x0,
+        y0,
+        out_w: ((eff_w as f64 * rot_w as f64).round() as usize).clamp(1, rot_w - x0),
+        out_h: ((eff_h as f64 * rot_h as f64).round() as usize).clamp(1, rot_h - y0),
+    }
+}
+
+/// Pixel dimensions `apply_geometry` produces for an EXIF-oriented photo of `base_w x base_h`.
+pub fn geometry_output_dims(base_w: u32, base_h: u32, geom: &GeometrySettings) -> (u32, u32) {
+    let win = resolve_crop_window(base_w, base_h, geom);
+    (win.out_w as u32, win.out_h as u32)
+}
+
+type LinearBuffers<'a> = (u32, u32, Cow<'a, [f32]>, Option<Cow<'a, [f32]>>);
+
 /// Applies manual 90-degree rotation steps, straighten angle (zero empty corners!), and normalized crop (RF25, RF26).
 pub fn apply_geometry(
     oriented: &LinearImage,
     geom: &GeometrySettings,
 ) -> (u32, u32, Vec<f32>, Option<Vec<f32>>) {
-    let steps = geom.rotate_90_steps % 4;
-    let (rot_w, rot_h, rot_rgb, rot_alpha) = rotate_90_cw(
+    let (w, h, rgb, alpha) = geometry_cow(oriented, geom);
+    (w, h, rgb.into_owned(), alpha.map(Cow::into_owned))
+}
+
+/// Geometry + optional downscale in one step. Returns `None` when neither changes a single pixel,
+/// so callers can keep using the original buffers instead of cloning hundreds of MB.
+pub fn apply_geometry_and_scale(
+    oriented: &LinearImage,
+    geom: &GeometrySettings,
+    max_long_edge: Option<u32>,
+) -> Option<(u32, u32, Vec<f32>, Option<Vec<f32>>)> {
+    let (w, h, rgb, alpha) = geometry_cow(oriented, geom);
+    if let Some(limit) = max_long_edge {
+        if limit != 0 && w.max(h) > limit {
+            return Some(downscale_linear(w, h, &rgb, alpha.as_deref(), limit));
+        }
+    }
+    match rgb {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(rgb) => Some((w, h, rgb, alpha.map(Cow::into_owned))),
+    }
+}
+
+fn geometry_cow<'a>(oriented: &'a LinearImage, geom: &GeometrySettings) -> LinearBuffers<'a> {
+    let CropWindow {
+        rot_w,
+        rot_h,
+        x0: crop_x0,
+        y0: crop_y0,
+        out_w,
+        out_h,
+    } = resolve_crop_window(oriented.width, oriented.height, geom);
+    let (rot_rgb, rot_alpha) = rotate_90_cw(
         oriented.width as usize,
         oriented.height as usize,
         &oriented.rgb,
         oriented.alpha.as_deref(),
-        steps,
+        geom.rotate_90_steps % 4,
     );
 
     let angle = geom.straighten_deg;
-    let (in_x, in_y, in_w, in_h) = inscribed_crop_for_straighten(rot_w as u32, rot_h as u32, angle);
-
-    let eff_x = (in_x + geom.crop.x * in_w).clamp(0.0, 0.99);
-    let eff_y = (in_y + geom.crop.y * in_h).clamp(0.0, 0.99);
-    let eff_w = (geom.crop.w * in_w).clamp(0.01, 1.0 - eff_x);
-    let eff_h = (geom.crop.h * in_h).clamp(0.01, 1.0 - eff_y);
-
-    let crop_x0 = (eff_x as f64 * rot_w as f64).round() as usize;
-    let crop_y0 = (eff_y as f64 * rot_h as f64).round() as usize;
-    let out_w = ((eff_w as f64 * rot_w as f64).round() as usize)
-        .clamp(1, rot_w.saturating_sub(crop_x0).max(1));
-    let out_h = ((eff_h as f64 * rot_h as f64).round() as usize)
-        .clamp(1, rot_h.saturating_sub(crop_y0).max(1));
-
     if angle.abs() < 1e-4 {
         if crop_x0 == 0 && crop_y0 == 0 && out_w == rot_w && out_h == rot_h {
             return (rot_w as u32, rot_h as u32, rot_rgb, rot_alpha);
         }
         let mut out_rgb = vec![0.0_f32; out_w * out_h * 3];
-        let mut out_alpha = rot_alpha.as_ref().map(|_| vec![1.0_f32; out_w * out_h]);
-        for y in 0..out_h {
-            let sy = (crop_y0 + y).min(rot_h - 1);
-            let src_row_start = (sy * rot_w + crop_x0) * 3;
-            let dst_row_start = y * out_w * 3;
-            out_rgb[dst_row_start..dst_row_start + out_w * 3]
-                .copy_from_slice(&rot_rgb[src_row_start..src_row_start + out_w * 3]);
-            if let (Some(src_a), Some(dst_a)) = (&rot_alpha, &mut out_alpha) {
-                let sa = sy * rot_w + crop_x0;
-                let da = y * out_w;
-                dst_a[da..da + out_w].copy_from_slice(&src_a[sa..sa + out_w]);
+        out_rgb
+            .par_chunks_mut(out_w * 3)
+            .enumerate()
+            .for_each(|(y, row)| {
+                let start = ((crop_y0 + y) * rot_w + crop_x0) * 3;
+                row.copy_from_slice(&rot_rgb[start..start + out_w * 3]);
+            });
+        let out_alpha = rot_alpha.as_deref().map(|src_a| {
+            let mut dst_a = vec![1.0_f32; out_w * out_h];
+            for (y, row) in dst_a.chunks_exact_mut(out_w).enumerate() {
+                let start = (crop_y0 + y) * rot_w + crop_x0;
+                row.copy_from_slice(&src_a[start..start + out_w]);
             }
-        }
-        return (out_w as u32, out_h as u32, out_rgb, out_alpha);
+            Cow::Owned(dst_a)
+        });
+        return (out_w as u32, out_h as u32, Cow::Owned(out_rgb), out_alpha);
     }
 
     let rad = (-angle).to_radians() as f64;
@@ -111,76 +250,71 @@ pub fn apply_geometry(
     let sin_a = rad.sin();
     let cx = (rot_w as f64 - 1.0) * 0.5;
     let cy = (rot_h as f64 - 1.0) * 0.5;
+    let source_point = |x: usize, y: usize| -> (f64, f64) {
+        let dx = (crop_x0 + x) as f64 - cx;
+        let dy = (crop_y0 + y) as f64 - cy;
+        (
+            (dx * cos_a - dy * sin_a + cx).clamp(0.0, (rot_w - 1) as f64),
+            (dx * sin_a + dy * cos_a + cy).clamp(0.0, (rot_h - 1) as f64),
+        )
+    };
 
     let mut out_rgb = vec![0.0_f32; out_w * out_h * 3];
-    let mut out_alpha = rot_alpha.as_ref().map(|_| vec![1.0_f32; out_w * out_h]);
-
     out_rgb
         .par_chunks_mut(out_w * 3)
         .enumerate()
         .for_each(|(y, row_rgb)| {
-            let dy = (crop_y0 + y) as f64 - cy;
-            for x in 0..out_w {
-                let dx = (crop_x0 + x) as f64 - cx;
-                let sx = (dx * cos_a - dy * sin_a + cx).clamp(0.0, (rot_w - 1) as f64);
-                let sy = (dx * sin_a + dy * cos_a + cy).clamp(0.0, (rot_h - 1) as f64);
-                let px = sample_bilinear_rgb(&rot_rgb, rot_w, rot_h, sx, sy);
-                row_rgb[x * 3] = px[0];
-                row_rgb[x * 3 + 1] = px[1];
-                row_rgb[x * 3 + 2] = px[2];
+            for (x, dst) in row_rgb.chunks_exact_mut(3).enumerate() {
+                let (sx, sy) = source_point(x, y);
+                dst.copy_from_slice(&sample_bilinear_rgb(&rot_rgb, rot_w, rot_h, sx, sy));
             }
         });
 
-    if let (Some(src_a), Some(dst_a)) = (&rot_alpha, &mut out_alpha) {
+    let out_alpha = rot_alpha.as_deref().map(|src_a| {
+        let mut dst_a = vec![1.0_f32; out_w * out_h];
         dst_a
             .par_chunks_mut(out_w)
             .enumerate()
             .for_each(|(y, row_a)| {
-                let dy = (crop_y0 + y) as f64 - cy;
-                for x in 0..out_w {
-                    let dx = (crop_x0 + x) as f64 - cx;
-                    let sx = (dx * cos_a - dy * sin_a + cx).clamp(0.0, (rot_w - 1) as f64);
-                    let sy = (dx * sin_a + dy * cos_a + cy).clamp(0.0, (rot_h - 1) as f64);
-                    row_a[x] = sample_bilinear_scalar(src_a, rot_w, rot_h, sx, sy);
+                for (x, slot) in row_a.iter_mut().enumerate() {
+                    let (sx, sy) = source_point(x, y);
+                    *slot = sample_bilinear_scalar(src_a, rot_w, rot_h, sx, sy);
                 }
             });
-    }
+        Cow::Owned(dst_a)
+    });
 
-    (out_w as u32, out_h as u32, out_rgb, out_alpha)
+    (out_w as u32, out_h as u32, Cow::Owned(out_rgb), out_alpha)
 }
 
-fn rotate_90_cw(
+fn rotate_90_cw<'a>(
     w: usize,
     h: usize,
-    rgb: &[f32],
-    alpha: Option<&[f32]>,
+    rgb: &'a [f32],
+    alpha: Option<&'a [f32]>,
     steps: u8,
-) -> (usize, usize, Vec<f32>, Option<Vec<f32>>) {
+) -> (Cow<'a, [f32]>, Option<Cow<'a, [f32]>>) {
     if steps == 0 {
-        return (w, h, rgb.to_vec(), alpha.map(|a| a.to_vec()));
+        return (Cow::Borrowed(rgb), alpha.map(Cow::Borrowed));
     }
-    let (out_w, out_h) = if steps % 2 == 1 { (h, w) } else { (w, h) };
-    let mut out_rgb = vec![0.0_f32; out_w * out_h * 3];
-    let mut out_alpha = alpha.map(|_| vec![1.0_f32; out_w * out_h]);
-    for y in 0..h {
-        for x in 0..w {
-            let (dx, dy) = match steps {
-                1 => (h - 1 - y, x),
-                2 => (w - 1 - x, h - 1 - y),
-                3 => (y, w - 1 - x),
-                _ => (x, y),
-            };
-            let si = y * w + x;
-            let di = dy * out_w + dx;
-            out_rgb[di * 3] = rgb[si * 3];
-            out_rgb[di * 3 + 1] = rgb[si * 3 + 1];
-            out_rgb[di * 3 + 2] = rgb[si * 3 + 2];
-            if let (Some(sa), Some(da)) = (alpha, &mut out_alpha) {
-                da[di] = sa[si];
-            }
-        }
-    }
-    (out_w, out_h, out_rgb, out_alpha)
+    let out_w = if steps % 2 == 1 { h } else { w };
+    let source_index = move |ox: usize, oy: usize| -> usize {
+        let (sx, sy) = match steps {
+            1 => (oy, h - 1 - ox),
+            2 => (w - 1 - ox, h - 1 - oy),
+            3 => (w - 1 - oy, ox),
+            _ => (ox, oy),
+        };
+        sy * w + sx
+    };
+    let mut out_rgb = vec![0.0_f32; w * h * 3];
+    remap_rgb(&mut out_rgb, out_w, rgb, source_index);
+    let out_alpha = alpha.map(|src_a| {
+        let mut dst_a = vec![1.0_f32; w * h];
+        remap_scalar(&mut dst_a, out_w, src_a, source_index);
+        Cow::Owned(dst_a)
+    });
+    (Cow::Owned(out_rgb), out_alpha)
 }
 
 #[inline]
@@ -335,25 +469,14 @@ impl ViewportPhotoMapper {
         let bw = base_w.max(1) as f64;
         let bh = base_h.max(1) as f64;
         let steps = geom.rotate_90_steps % 4;
-        let (rw_u, rh_u) = if steps % 2 == 1 {
-            (base_h.max(1), base_w.max(1))
-        } else {
-            (base_w.max(1), base_h.max(1))
-        };
-        let rw = rw_u as f64;
-        let rh = rh_u as f64;
-
         let angle = geom.straighten_deg;
-        let (in_x, in_y, in_w, in_h) = inscribed_crop_for_straighten(rw_u, rh_u, angle);
-        let eff_x = (in_x + geom.crop.x * in_w).clamp(0.0, 0.99) as f64;
-        let eff_y = (in_y + geom.crop.y * in_h).clamp(0.0, 0.99) as f64;
-        let eff_w = (geom.crop.w * in_w).clamp(0.01, 1.0 - eff_x as f32) as f64;
-        let eff_h = (geom.crop.h * in_h).clamp(0.01, 1.0 - eff_y as f32) as f64;
-
-        let crop_x0 = (eff_x * rw).round();
-        let crop_y0 = (eff_y * rh).round();
-        let out_w = (eff_w * rw).round().clamp(1.0, (rw - crop_x0).max(1.0));
-        let out_h = (eff_h * rh).round().clamp(1.0, (rh - crop_y0).max(1.0));
+        let win = resolve_crop_window(base_w, base_h, geom);
+        let rw = win.rot_w as f64;
+        let rh = win.rot_h as f64;
+        let crop_x0 = win.x0 as f64;
+        let crop_y0 = win.y0 as f64;
+        let out_w = win.out_w as f64;
+        let out_h = win.out_h as f64;
 
         let rad_neg = (-angle).to_radians() as f64;
         let rad_pos = angle.to_radians() as f64;

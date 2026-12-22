@@ -1,11 +1,6 @@
 use std::sync::Mutex;
 
-use crate::error::EngineResult;
-use crate::pipeline::{
-    apply_detail_filters, apply_exif_orientation, apply_geometry, downscale_linear,
-    finalize_rgba8_and_histogram, render_cpu, render_prepared_cpu, CurveLut, HistogramData,
-    ProcessedLinear, RenderOptions, RenderedFrame,
-};
+use crate::pipeline::{prepare_source, render_prepared_cpu, RenderOptions, RenderedFrame};
 use crate::recipe::Recipe;
 use crate::decode::LinearImage;
 
@@ -14,10 +9,11 @@ mod inner {
     use std::panic::{catch_unwind, AssertUnwindSafe};
 
     use bytemuck::{Pod, Zeroable};
+    use rayon::prelude::*;
     use wgpu::util::DeviceExt;
 
     use crate::camera_profiles::{CameraMakeArchetype, CameraProfileParams, DetectedColorSpace};
-    use crate::color::{wb_multipliers, OutputColorProfile};
+    use crate::color::wb_multipliers;
     use crate::error::{EngineError, EngineResult};
     use crate::pipeline::{CurveLut, HistogramData, RenderedFrame};
     use crate::recipe::{ColorGradingWheel, Recipe};
@@ -757,6 +753,22 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    /// Interleaves RGB + optional alpha into the vec4 layout the storage buffer needs.
+    fn pad_rgb_to_rgba(rgb: &[f32], alpha: Option<&[f32]>) -> Vec<f32> {
+        let mut padded = vec![1.0_f32; rgb.len() / 3 * 4];
+        padded
+            .par_chunks_exact_mut(4)
+            .zip(rgb.par_chunks_exact(3))
+            .enumerate()
+            .for_each(|(i, (dst, px))| {
+                dst[..3].copy_from_slice(px);
+                if let Some(a) = alpha {
+                    dst[3] = a[i];
+                }
+            });
+        padded
+    }
+
     fn build_curve_luts(recipe: &Recipe) -> Vec<f32> {
         let master = CurveLut::from_points(&recipe.curves.master);
         let red = CurveLut::from_points(&recipe.curves.red);
@@ -1004,22 +1016,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
 
             if need_realloc {
-                let mut padded = Vec::with_capacity(px_count * 4);
-                if let Some(a_slice) = alpha {
-                    for (i, chunk) in rgb.chunks_exact(3).enumerate() {
-                        padded.push(chunk[0]);
-                        padded.push(chunk[1]);
-                        padded.push(chunk[2]);
-                        padded.push(a_slice[i]);
-                    }
-                } else {
-                    for chunk in rgb.chunks_exact(3) {
-                        padded.push(chunk[0]);
-                        padded.push(chunk[1]);
-                        padded.push(chunk[2]);
-                        padded.push(1.0_f32);
-                    }
-                }
+                let padded = pad_rgb_to_rgba(rgb, alpha);
                 let luts = build_curve_luts(recipe);
 
                 let param_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1105,22 +1102,7 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
                 });
             } else if let Some(slot) = self.resident.as_mut() {
                 if need_upload_src {
-                    let mut padded = Vec::with_capacity(px_count * 4);
-                    if let Some(a_slice) = alpha {
-                        for (i, chunk) in rgb.chunks_exact(3).enumerate() {
-                            padded.push(chunk[0]);
-                            padded.push(chunk[1]);
-                            padded.push(chunk[2]);
-                            padded.push(a_slice[i]);
-                        }
-                    } else {
-                        for chunk in rgb.chunks_exact(3) {
-                            padded.push(chunk[0]);
-                            padded.push(chunk[1]);
-                            padded.push(chunk[2]);
-                            padded.push(1.0_f32);
-                        }
-                    }
+                    let padded = pad_rgb_to_rgba(rgb, alpha);
                     self.queue
                         .write_buffer(&slot.in_buf, 0, bytemuck::cast_slice(&padded));
                     slot.cache_key = cache_key;
@@ -1200,7 +1182,6 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
             slot.staging_rgba_buf.unmap();
             slot.staging_hist_buf.unmap();
 
-            let _ = OutputColorProfile::Srgb;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             Ok(RenderedFrame {
                 width: w,
@@ -1383,12 +1364,8 @@ impl RenderEngine {
         recipe: &Recipe,
         options: &RenderOptions,
     ) -> RenderedFrame {
-        let oriented = apply_exif_orientation(source);
-        let (gw, gh, g_rgb, g_alpha) = apply_geometry(&oriented, &recipe.geometry);
-        let (w, h, scaled_rgb, alpha) = match options.max_long_edge {
-            Some(limit) => downscale_linear(gw, gh, &g_rgb, g_alpha.as_deref(), limit),
-            None => (gw, gh, g_rgb, g_alpha),
-        };
+        let prepared = prepare_source(source, &recipe.geometry, options.max_long_edge);
+        let (w, h) = (prepared.width, prepared.height);
 
         let archetype = if options.camera_archetype != crate::camera_profiles::CameraMakeArchetype::Generic {
             options.camera_archetype
@@ -1412,8 +1389,8 @@ impl RenderEngine {
                         0,
                         w,
                         h,
-                        &scaled_rgb,
-                        alpha.as_deref(),
+                        &prepared.rgb,
+                        prepared.alpha.as_deref(),
                         recipe,
                         archetype,
                         cspace,
@@ -1425,38 +1402,10 @@ impl RenderEngine {
             }
         }
 
-        let _ = (
-            apply_detail_filters,
-            finalize_rgba8_and_histogram,
-            CurveLut::from_points,
-            ProcessedLinear {
-                width: 0,
-                height: 0,
-                rgb: Vec::new(),
-                alpha: None,
-                overlay_alpha: None,
-            },
-            HistogramData {
-                red: Vec::new(),
-                green: Vec::new(),
-                blue: Vec::new(),
-                luma: Vec::new(),
-                total_pixels: 0,
-                shadow_clipped_pixels: 0,
-                highlight_clipped_pixels: 0,
-                is_reduced_view: false,
-            },
-            render_cpu,
-        );
         let mut cpu_opts = options.clone();
-        cpu_opts.base_photo_dims = Some((oriented.width, oriented.height));
+        cpu_opts.base_photo_dims = Some(prepared.base_dims);
         cpu_opts.camera_archetype = archetype;
         cpu_opts.detected_color_space = cspace;
-        render_prepared_cpu(w, h, &scaled_rgb, alpha.as_deref(), recipe, &cpu_opts)
+        render_prepared_cpu(w, h, &prepared.rgb, prepared.alpha.as_deref(), recipe, &cpu_opts)
     }
-}
-
-#[allow(dead_code)]
-fn _keep_result_import() -> EngineResult<()> {
-    Ok(())
 }

@@ -165,7 +165,7 @@ export const TopBar: React.FC<TopBarProps> = React.memo(({
           aria-live="polite"
         >
           {saveState === "saved" && <CheckCircle2 size={12} />}
-          {saveState === "saving" && <Loader2 size={12} />}
+          {saveState === "saving" && <Loader2 size={12} className="spin" />}
           {saveState === "error" && <AlertTriangle size={12} />}
           <span>
             {saveState === "saved"

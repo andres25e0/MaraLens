@@ -22,8 +22,9 @@ pub use camera_profiles::{
     DetectedColorSpace,
 };
 pub use catalog::{
-    BatchApplyResult, CacheStats, Catalog, FolderSummary, ImportFailureItem, ImportReport,
-    PhotoFilter, PhotoRecord, PresetRecord, RevisionRecord,
+    BatchApplyResult, BatchRevertResult, CacheStats, Catalog, FolderSummary, ImportFailureItem,
+    ImportPlan, ImportReport, InspectedImport, PhotoFilter, PhotoRecord, PresetRecord,
+    RevisionRecord, RevisionSummary,
 };
 pub use color::{eyedropper_wb_from_linear_rgb, wb_multipliers, OutputColorProfile};
 pub use decode::{
@@ -39,8 +40,9 @@ pub use export::{
 };
 pub use gpu::RenderEngine;
 pub use pipeline::{
-    apply_detail_filters, apply_exif_orientation, apply_geometry, downscale_linear,
-    evaluate_mask_alpha, evaluate_mask_alpha_for_viewport, process_linear_cpu,
+    apply_detail_filters, apply_exif_orientation, apply_geometry, apply_geometry_and_scale,
+    downscale_linear, evaluate_mask_alpha, evaluate_mask_alpha_for_viewport, geometry_output_dims,
+    into_exif_oriented, process_linear_cpu,
     process_pixel_linear, process_prepared_linear_cpu, process_prepared_linear_cpu_with_dims,
     render_cpu, render_prepared_cpu, sample_linear_patch_for_wb, sample_patch_from_rgb, CurveLut,
     HistogramData, RenderOptions, RenderedFrame, ViewportPhotoMapper,

@@ -1,4 +1,4 @@
-# Inventario de Licencias de Terceros — MaraLens v1.0
+# Inventario de Licencias de Terceros — MaraLens v1.1
 
 Todos los componentes incluidos cuentan con licencias compatibles con la distribución de **MaraLens** bajo **GPL-3.0-only**. No se incluyen fuentes privativas ni servicios en la nube.
 
@@ -18,6 +18,7 @@ Todos los componentes incluidos cuentan con licencias compatibles con la distrib
 | `wgpu` / `pollster` / `bytemuck` | Aceleración opcional GPU (WGSL / D3D12) con respaldo CPU | MIT / Apache-2.0 |
 | `rayon` | Procesamiento paralelo multi-hilo en CPU | MIT / Apache-2.0 |
 | `serde` / `serde_json` | Serialización estricta de recetas y ajustes JSON | MIT / Apache-2.0 |
+| `base64` | Codificación compacta de las máscaras de IA guardadas en las recetas | MIT / Apache-2.0 |
 | `sha2` | Huellas de verificación de identidad en revinculación | MIT / Apache-2.0 |
 | `chrono` / `uuid` / `walkdir` / `thiserror` | Utilidades de fechas, identificadores, recorrido y errores | MIT / Apache-2.0 |
 | `windows` / `windows-sys` | Decodificador WIC HEIF/AVIF + `IWICColorContext`, perfil ICC de pantalla y unidades extraíbles | MIT / Apache-2.0 |
