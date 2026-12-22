@@ -15,6 +15,7 @@ tsconfig.node.zip
 *.sqlite-wal
 *.sqlite-shm
 
-# Ejecutable listo para abrir en la carpeta principal (lo crea "npm run exe")
+# Ejecutable e instalador en la carpeta principal (los crean "npm run exe" y "npm run instalador")
 /MaraLens.exe
+/MaraLens-Instalador.exe
 /DirectML.dll

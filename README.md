@@ -13,6 +13,19 @@ Todo el flujo funciona **100 % en local**: sin cuenta, sin conexión a internet,
 
 ---
 
+## Descargar e instalar
+
+### [⬇ Descargar MaraLens para Windows](https://github.com/andres25e0/MaraLens/releases/latest/download/MaraLens-Instalador.exe)
+
+1. Descarga `MaraLens-Instalador.exe` y ábrelo.
+2. Se instala solo, crea los accesos directos en el escritorio y en el menú Inicio, y abre la aplicación.
+
+No pide permisos de administrador ni necesita internet: incluye los modelos de IA y todo lo demás. Para actualizar, abre el instalador nuevo; tu catálogo se conserva. Para quitarlo, ve a *Configuración → Aplicaciones → Aplicaciones instaladas*.
+
+> **Si Windows muestra «Windows protegió su PC»:** pulsa **Más información → Ejecutar de todas formas**. Aparece porque el instalador todavía no lleva firma digital. Si el *Control inteligente de aplicaciones* está activado, Windows puede bloquearlo sin ofrecer esa opción.
+
+---
+
 ## Documentación del Proyecto
 
 | Documento | Descripción |
@@ -90,14 +103,14 @@ npm run tauri dev
 # 5. Compilar y dejar MaraLens.exe en la carpeta principal, listo para abrir con doble clic
 npm run exe
 
-# 6. Compilar también el instalador NSIS sin conexión (RNF13–RNF14)
-npm run tauri build
+# 6. Compilar también el instalador de un clic, MaraLens-Instalador.exe (RNF13–RNF14)
+npm run instalador
 ```
 
 Artefactos generados:
 - **Ejecutable para abrir directamente: `MaraLens.exe`**, en la carpeta principal del proyecto (junto a su `DirectML.dll`; no los separes ni los saques de la carpeta, porque la IA local usa los modelos de `src-tauri/resources/models/`).
 - Ejecutable de producción original: `target/release/maralens.exe`
-- Instalador NSIS offline: `target/release/bundle/nsis/MaraLens_1.1.0_x64-setup.exe`
+- **Instalador sin conexión: `MaraLens-Instalador.exe`**, en la carpeta principal del proyecto. Se instala al abrirlo; para instalarlo sin ventanas, añade `/S`.
 
 Los ejecutables no se guardan en Git: cada persona los genera con los comandos anteriores.
 
@@ -106,7 +119,7 @@ Para hacer pruebas sin tocar tu catálogo real, define la variable de entorno `M
 Verificación de integridad `SHA-256` ([`SHA256SUMS.txt`](SHA256SUMS.txt)):
 
 ```powershell
-Get-FileHash target\release\maralens.exe, target\release\bundle\nsis\*.exe -Algorithm SHA256
+Get-FileHash MaraLens.exe, MaraLens-Instalador.exe -Algorithm SHA256
 ```
 
 ---

@@ -99,7 +99,7 @@ flowchart LR
 | [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) | Inventario de licencias de crates Rust, paquetes npm y modelos ONNX. |
 | [SHA256SUMS.txt](SHA256SUMS.txt) | Sumas criptográficas SHA-256 de `maralens.exe` y del instalador NSIS. |
 | [Cargo.toml](Cargo.toml) | Workspace Cargo (`maralens-engine` + `src-tauri`) y perfil `release` (`opt-level=3`, `lto="thin"`). |
-| [package.json](package.json) | Scripts (`dev`, `build`, `tauri` y `exe`, que deja `MaraLens.exe` en la carpeta principal mediante [scripts/build-exe.mjs](scripts/build-exe.mjs)) y dependencias React/Vite/Lucide. |
+| [package.json](package.json) | Scripts (`dev`, `build`, `tauri`, `exe` e `instalador`; los dos últimos dejan `MaraLens.exe` y `MaraLens-Instalador.exe` en la carpeta principal mediante [scripts/build-exe.mjs](scripts/build-exe.mjs)) y dependencias React/Vite/Lucide. |
 | [.gitattributes](.gitattributes) | Finales de línea, archivos binarios y estadísticas de lenguajes de GitHub. |
 | [rust-toolchain.toml](rust-toolchain.toml) | Toolchain fijado `x86_64-pc-windows-msvc` para compilaciones reproducibles. |
 
@@ -138,7 +138,7 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [src/cache.rs](src-tauri/src/cache.rs) | Caché LRU de 2 niveles (`TwoTierSourceCache`: 24 previews 1600 px + 1 full-res 1:1), claves VRAM y pool de workers de miniaturas en segundo plano. |
 | [src/commands.rs](src-tauri/src/commands.rs) | `AppState` y comandos `#[tauri::command]` asíncronos (importación, render binario IPC, detección IA, presets, lotes y exportación). |
 | [src/monitor.rs](src-tauri/src/monitor.rs) | Lectura del perfil ICC del monitor activo en Windows (`WcsGetDefaultColorProfile`). |
-| [tauri.conf.json](src-tauri/tauri.conf.json) | Configuración de ventana, capacidades mínimas, empaquetado NSIS offline y recursos (`DirectML.dll` + modelos `.onnx`). |
+| [tauri.conf.json](src-tauri/tauri.conf.json) | Configuración de ventana, capacidades mínimas, empaquetado NSIS offline y recursos (`DirectML.dll` + modelos `.onnx`). [nsis/un-clic.nsh](src-tauri/nsis/un-clic.nsh) hace que el instalador funcione con un solo clic. |
 | `resources/models/` | 4 redes neuronales locales open-source (`detr_panoptic.onnx`, `mobilesam_encoder.onnx`, `mobilesam_decoder.onnx`, `modnet_portrait.onnx`) + `DirectML.dll`. |
 
 ---

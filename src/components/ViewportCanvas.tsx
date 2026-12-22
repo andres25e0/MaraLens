@@ -1244,7 +1244,7 @@ export const ViewportCanvas: React.FC<ViewportCanvasProps> = React.memo(({
             <ZoomOut size={14} />
           </button>
           <span className="tabular" style={{ fontSize: 11, minWidth: 38, textAlign: "center", color: "var(--text-secondary)" }}>
-            {Math.round(effectiveScale * 100)}%
+            {activePhoto ? `${Math.round(effectiveScale * 100)}%` : "—"}
           </span>
           <button
             type="button"

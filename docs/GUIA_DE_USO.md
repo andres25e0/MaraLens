@@ -11,11 +11,11 @@ Bienvenido a **MaraLens**, un editor fotográfico no destructivo, 100 % local y 
 - **Conexión a internet:** **No requerida.** Todo el revelado, el catálogo SQLite y los modelos de inteligencia artificial corren 100 % en tu equipo.
 
 ### Formas de ejecutar MaraLens
-1. **Ejecutable directo:** haz doble clic en `MaraLens.exe`, en la carpeta principal del proyecto. Si todavía no existe, créalo con `npm run exe`.
-2. **Instalador de Windows (NSIS sin conexión):** ejecuta `MaraLens_1.1.0_x64-setup.exe` (incluye WebView2 offline).
+1. **Instalador (recomendado):** descarga [`MaraLens-Instalador.exe`](https://github.com/andres25e0/MaraLens/releases/latest/download/MaraLens-Instalador.exe) y ábrelo. Se instala solo, crea los accesos directos y abre la aplicación. No necesita internet ni permisos de administrador.
+2. **Ejecutable directo:** si tienes el proyecto en tu equipo, haz doble clic en `MaraLens.exe`, en la carpeta principal. Si todavía no existe, créalo con `npm run exe`.
 3. **Desde el código fuente:** sigue los pasos de compilación en el [README principal](../README.md#compilación-y-pruebas-desde-el-código-fuente).
 
-> **Nota sobre Control Inteligente de Aplicaciones (Windows 11 Smart App Control):** las compilaciones locales no llevan firma digital comercial. Si Windows 11 tiene *Control Inteligente de Aplicaciones* activado y bloquea el binario compilado localmente, puedes revisarlo en *Seguridad de Windows → Control de aplicaciones y navegador → Control inteligente de aplicaciones*.
+> **Avisos de Windows:** MaraLens todavía no lleva firma digital. Si aparece «Windows protegió su PC», pulsa **Más información → Ejecutar de todas formas**. Si el *Control inteligente de aplicaciones* está activado y lo bloquea, puedes revisarlo en *Seguridad de Windows → Control de aplicaciones y navegador → Control inteligente de aplicaciones*.
 
 ---
 

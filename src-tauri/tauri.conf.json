@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MaraLens",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "identifier": "org.maralens.editor",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -32,7 +32,9 @@
     "targets": ["nsis"],
     "resources": {
       "resources/models/*.onnx": "resources/models/",
-      "resources/DirectML.dll": "./"
+      "resources/DirectML.dll": "./",
+      "../LICENSE": "LICENSE.txt",
+      "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md"
     },
     "icon": [
       "icons/32x32.png",
@@ -53,7 +55,8 @@
         "installMode": "currentUser",
         "languages": ["Spanish", "English"],
         "displayLanguageSelector": false,
-        "installerIcon": "icons/icon.ico"
+        "installerIcon": "icons/icon.ico",
+        "installerHooks": "nsis/un-clic.nsh"
       }
     }
   }
