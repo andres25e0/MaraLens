@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="76" viewBox="0 0 400 76" role="img" aria-label="Descargar MaraLens para Windows">
+  <rect width="400" height="76" rx="14" fill="#1f6feb"/>
+  <g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M44 20v26M33 36l11 11 11-11M29 56h30"/>
+  </g>
+  <g fill="#fff" font-family="'Segoe UI', system-ui, -apple-system, 'Helvetica Neue', Arial, sans-serif">
+    <text x="82" y="36" font-size="23" font-weight="700" textLength="224" lengthAdjust="spacingAndGlyphs">Descargar MaraLens</text>
+    <text x="82" y="58" font-size="15" textLength="262" lengthAdjust="spacingAndGlyphs">Para Windows 11 · gratis · un solo clic</text>
+  </g>
+</svg>

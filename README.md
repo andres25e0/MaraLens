@@ -1,5 +1,13 @@
 # MaraLens
 
+<p align="center">
+  <a href="https://github.com/andres25e0/MaraLens/releases/latest/download/MaraLens-Instalador.exe"><img src="docs/assets/boton-descargar.svg" alt="Descargar MaraLens para Windows" width="400"></a>
+</p>
+
+<p align="center">
+  <a href="#descargar-e-instalar">Cómo se instala</a> · <a href="https://github.com/andres25e0/MaraLens/releases">Novedades y versiones anteriores</a>
+</p>
+
 [![Licencia: GPL-3.0](https://img.shields.io/badge/Licencia-GPL--3.0--only-blue.svg)](LICENSE)
 [![Plataforma: Windows 11 x64](https://img.shields.io/badge/Plataforma-Windows%2011%20x64-0078D6.svg)](#compilación-y-pruebas-desde-el-código-fuente)
 [![Lenguaje principal](https://img.shields.io/github/languages/top/andres25e0/MaraLens?logo=rust&color=dea584)](https://github.com/andres25e0/MaraLens)
@@ -15,9 +23,7 @@ Todo el flujo funciona **100 % en local**: sin cuenta, sin conexión a internet,
 
 ## Descargar e instalar
 
-### [⬇ Descargar MaraLens para Windows](https://github.com/andres25e0/MaraLens/releases/latest/download/MaraLens-Instalador.exe)
-
-1. Descarga `MaraLens-Instalador.exe` y ábrelo.
+1. Descarga [`MaraLens-Instalador.exe`](https://github.com/andres25e0/MaraLens/releases/latest/download/MaraLens-Instalador.exe) y ábrelo.
 2. Se instala solo, crea los accesos directos en el escritorio y en el menú Inicio, y abre la aplicación.
 
 No pide permisos de administrador ni necesita internet: incluye los modelos de IA y todo lo demás. Para actualizar, abre el instalador nuevo; tu catálogo se conserva. Para quitarlo, ve a *Configuración → Aplicaciones → Aplicaciones instaladas*.
