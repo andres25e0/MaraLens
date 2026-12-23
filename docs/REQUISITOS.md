@@ -153,6 +153,16 @@ El documento original establece una sesión típica de trabajo que valida el flu
 | **F01** | Adaptación móvil ARM64 reutilizando el motor de revelado sin interfaz. | **Preparado arquitectónicamente:** `crates/maralens-engine` es 100 % independiente de Tauri y de la UI. |
 | **F02** | Máscaras paramétricas (radial, lineal, pincel) y selección local por IA con licencias libres verificadas y refinamiento manual. | **Implementado y verificado en v1.0:** máscaras radiales/lineales/pincel/luminancia/color fijadas en *photo-space* (giran y se recortan con la foto) + modelos ONNX 100 % locales (desde la v1.3: `D-FINE` 365 clases, `EoMT` para la escena, `SAM 2.1` para siluetas y clics, y `MODNet` para cabello) acelerados por DirectML GPU / CPU. |
 
+### Correcciones de la v1.3.1
+
+| Corrección | Descripción | Verificación |
+| --- | --- | --- |
+| **Color de las fotos con perfil ICC** (`RF14`) | Una foto con un perfil incrustado se veía más clara y menos contrastada de lo debido, y así salía su copia en sRGB. | `photos_with_a_profile_look_right_in_the_viewer_and_the_thumbnail` (`color_reference.rs`) |
+| **Copias en Display P3 y Adobe RGB** (`RF15`) | Una foto sin perfil salía demasiado oscura en esos dos perfiles. También afectaba a los monitores con un perfil propio. | `exported_copies_hold_the_right_numbers_in_every_profile` y `a_monitor_with_its_own_profile_receives_the_right_numbers` (`color_reference.rs`) |
+| **Miniaturas y rellenos anteriores** (`RNF02`) | Lo que otras versiones guardaron en la caché con los colores equivocados se vuelve a calcular solo. | `thumbnails_from_versions_with_other_colors_are_generated_again` (`regressions.rs`) |
+
+Estas pruebas usan valores calculados fuera de MaraLens a partir de las normas de cada espacio de color. La prueba anterior creaba sus imágenes con la misma conversión con la que luego las leía, y por eso no vio el fallo.
+
 ### Ampliaciones incorporadas en v1.3
 
 | Ampliación | Descripción | Verificación |
@@ -182,7 +192,7 @@ El documento original establece una sesión típica de trabajo que valida el flu
 | **CP01** | Importación, deduplicación por ruta, filtros combinables, revinculación con `SHA-256` y eliminación del catálogo sin tocar disco. | `cp01_catalog_import_dedup_filter_relink_and_remove` (`lib.rs`) |
 | **CP02** | Interfaz responsiva `1280 × 720`, atajos de teclado, `100 %` real DPI, comparación `\`, navegación con foco numérico. | Verificado en pruebas de escritorio y componentes (`App.tsx`, `DevelopSlider.tsx`, `ViewportCanvas.tsx`) |
 | **CP03** | Manejo seguro de archivos dañados, truncados o incompatibles sin pánico ni bloqueo. | `cp03_corrupted_and_incompatible_files_handled_safely` (`lib.rs`) |
-| **CP04** | Gestión ICC, exposición (`+1 EV`), contraste pivote `0.18`, balance de blancos, saturación/intensidad y curvas Fritsch-Carlson. | `cp04_color_icc_light_wb_saturation_and_curves` (`lib.rs`) |
+| **CP04** | Gestión ICC, exposición (`+1 EV`), contraste pivote `0.18`, balance de blancos, saturación/intensidad y curvas Fritsch-Carlson. | `cp04_color_icc_light_wb_saturation_and_curves` (`lib.rs`) y valores de referencia externos (`color_reference.rs`) |
 | **CP05** | Orientación EXIF, rotación 90°, enderezado inscrito sin bordes vacíos, ruido/enfoque por bloques sin costuras y reinicio geométrico. | `cp05_geometry_tiled_detail_and_reset` (`lib.rs`) |
 | **CP06** | Historial Undo/Redo, ajustes preestablecidos JSON, sincronización en lote reversible, migración/respaldo SQLite y purga de caché. | `cp06_history_presets_batch_migration_and_cache_purge` (`lib.rs`) |
 | **CP07** | Validación canónica de rutas, exportación atómica anti-colisiones sin GPS ni sobrescritura de originales y diagnóstico sanitizado. | `cp07_security_exports_and_sanitized_diagnostics` (`lib.rs`) |

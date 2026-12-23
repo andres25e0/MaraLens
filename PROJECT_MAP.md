@@ -129,7 +129,8 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [security.rs](crates/maralens-engine/src/security.rs) | Validación canónica de rutas autorizadas (`AuthorizedScope`) y detección de unidades extraíbles en Windows. |
 | [error.rs](crates/maralens-engine/src/error.rs) y [diagnostics.rs](crates/maralens-engine/src/diagnostics.rs) | Códigos de error estructurados y registro de diagnósticos sanitizados sin datos personales. |
 | [tests/functional_audit.rs](crates/maralens-engine/tests/functional_audit.rs) | Auditoría funcional completa: pruebas sobre fotografías reales (IA de detección, siluetas y retrato), escalas de color Display P3 / Adobe RGB, perfiles Canon/Sony/Apple y paridad CPU vs GPU WGSL. |
-| [tests/regressions.rs](crates/maralens-engine/tests/regressions.rs) | Pruebas de los fallos corregidos en la versión 1.1.0: importación, lotes, historial, geometría, máscaras y exportación. |
+| [tests/color_reference.rs](crates/maralens-engine/tests/color_reference.rs) | Color comparado con valores calculados fuera de MaraLens: fotos con y sin perfil ICC, copias en sRGB, Display P3 y Adobe RGB, y monitores con perfil propio. |
+| [tests/regressions.rs](crates/maralens-engine/tests/regressions.rs) | Pruebas de los fallos corregidos desde la versión 1.1.0: importación, lotes, historial, geometría, máscaras, exportación y caché. |
 
 ---
 

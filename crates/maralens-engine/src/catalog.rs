@@ -22,6 +22,11 @@ use crate::security::{canonical_path_key, display_path_string, is_removable_driv
 
 pub const CATALOG_SCHEMA_VERSION: i32 = 1;
 
+/// Version of the pixels kept in the cache. Raise it whenever the same photo and recipe give a different
+/// picture, so that what earlier versions stored is generated again.
+/// 2: colors of photos with an embedded ICC profile (1.3.1).
+const CACHE_VERSION: u32 = 2;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhotoRecord {
     pub id: String,
@@ -731,7 +736,7 @@ impl Catalog {
 
     pub fn list_photos(&self, filter: &PhotoFilter) -> EngineResult<Vec<PhotoRecord>> {
         let mut stmt = self.conn.prepare(PHOTO_SELECT)?;
-        let rows = stmt.query_map(params![ENGINE_VERSION], |row| {
+        let rows = stmt.query_map(params![CACHE_VERSION], |row| {
             map_photo_row(row, &self.cache_dir)
         })?;
         let search = filter
@@ -810,7 +815,7 @@ impl Catalog {
         let mut photo = self
             .conn
             .prepare_cached(&format!("{PHOTO_SELECT} WHERE f.id = ?2"))?
-            .query_row(params![ENGINE_VERSION, photo_id], |row| {
+            .query_row(params![CACHE_VERSION, photo_id], |row| {
                 map_photo_row(row, &self.cache_dir)
             })
             .optional()?
@@ -1472,7 +1477,7 @@ impl Catalog {
 
     // ---- External Disposable Cache (Caché, Table 13, RNF02) ----
 
-    /// Registers a cache file keyed by (photo_id, revision_id, scale, profile, engine_version).
+    /// Registers a cache file keyed by (photo_id, revision_id, scale, profile, cache version).
     /// Changing any of these fields invalidates the previous cache entry!
     pub fn put_cache_entry(
         &mut self,
@@ -1485,7 +1490,7 @@ impl Catalog {
     ) -> EngineResult<()> {
         let key = format!(
             "{}|{}|{}|{}|{}",
-            photo_id, revision_id, scale, profile, ENGINE_VERSION
+            photo_id, revision_id, scale, profile, CACHE_VERSION
         );
         let now = Utc::now().to_rfc3339();
 
@@ -1517,7 +1522,7 @@ impl Catalog {
                 revision_id,
                 scale,
                 profile,
-                ENGINE_VERSION,
+                CACHE_VERSION,
                 rel_filename,
                 bytes_len as i64,
                 now
@@ -1535,7 +1540,7 @@ impl Catalog {
     ) -> EngineResult<Option<PathBuf>> {
         let key = format!(
             "{}|{}|{}|{}|{}",
-            photo_id, revision_id, scale, profile, ENGINE_VERSION
+            photo_id, revision_id, scale, profile, CACHE_VERSION
         );
         let rel: Option<String> = self
             .conn

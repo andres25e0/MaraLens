@@ -349,6 +349,33 @@ fn redetected_masks_are_never_served_from_a_stale_cache() {
 }
 
 #[test]
+fn thumbnails_from_versions_with_other_colors_are_generated_again() {
+    let tmp = TempDir::new().unwrap();
+    let mut catalog = open_catalog(&tmp);
+    let id = import_solid(&mut catalog, tmp.path(), &["a.png"]).remove(0);
+    let revision = catalog.get_photo(&id).unwrap().active_revision_id;
+    let file = catalog.cache_dir().join("t.jpg");
+    fs::write(&file, b"foto").unwrap();
+    catalog.put_cache_entry(&id, &revision, "thumb", "srgb", "t.jpg", 4).unwrap();
+    assert!(catalog.get_photo(&id).unwrap().thumbnail_path.is_some());
+
+    // The row as versions up to 1.3.0 wrote it.
+    let old_key = format!("{id}|{revision}|thumb|srgb|1");
+    let changed = rusqlite::Connection::open(catalog.db_path())
+        .unwrap()
+        .execute("UPDATE cache SET clave = ?1, version_motor = 1", [&old_key])
+        .unwrap();
+    assert_eq!(changed, 1);
+    assert!(catalog.get_photo(&id).unwrap().thumbnail_path.is_none());
+    assert!(catalog.get_cache_file(&id, &revision, "thumb", "srgb").unwrap().is_none());
+
+    // The new one takes its place, in the same file and without leaving the old row behind.
+    catalog.put_cache_entry(&id, &revision, "thumb", "srgb", "t.jpg", 4).unwrap();
+    assert!(file.exists());
+    assert_eq!(catalog.cache_stats().unwrap().indexed_entries, 1);
+}
+
+#[test]
 fn icc_output_matches_the_reference_when_split_across_threads() {
     // More pixels than one parallel block, all equal: every block must give the same answer.
     let pixels = [0.2_f32, 0.4, 0.15].repeat(20_000);

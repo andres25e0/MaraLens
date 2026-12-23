@@ -67,6 +67,8 @@ where
 /// Constructs a linear-TRC ColorProfile with exact sRGB primaries (working space, Figure 3).
 pub fn linear_srgb_profile() -> ColorProfile {
     let mut profile = ColorProfile::new_srgb();
+    // This code names the sRGB curve and wins over the curves below: with it, the profile is not linear.
+    profile.cicp = None;
     let linear_trc = ToneReprCurve::Parametric(vec![1.0]);
     profile.red_trc = Some(linear_trc.clone());
     profile.green_trc = Some(linear_trc.clone());
