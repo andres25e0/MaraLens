@@ -151,7 +151,16 @@ El documento original establece una sesión típica de trabajo que valida el flu
 | ID | Objetivo del documento original | Estado actual en MaraLens v1.0 |
 | --- | --- | --- |
 | **F01** | Adaptación móvil ARM64 reutilizando el motor de revelado sin interfaz. | **Preparado arquitectónicamente:** `crates/maralens-engine` es 100 % independiente de Tauri y de la UI. |
-| **F02** | Máscaras paramétricas (radial, lineal, pincel) y selección local por IA con licencias libres verificadas y refinamiento manual. | **Implementado y verificado en v1.0:** máscaras radiales/lineales/pincel/luminancia/color fijadas en *photo-space* (giran y se recortan con la foto) + 4 modelos ONNX 100 % locales (`DETR-ResNet50-Panoptic` 200 clases, `MobileSAM` interactivo y `MODNet` para cabello) acelerados por DirectML GPU / CPU. |
+| **F02** | Máscaras paramétricas (radial, lineal, pincel) y selección local por IA con licencias libres verificadas y refinamiento manual. | **Implementado y verificado en v1.0:** máscaras radiales/lineales/pincel/luminancia/color fijadas en *photo-space* (giran y se recortan con la foto) + modelos ONNX 100 % locales (desde la v1.3: `D-FINE` 365 clases, `EoMT` para la escena, `SAM 2.1` para siluetas y clics, y `MODNet` para cabello) acelerados por DirectML GPU / CPU. |
+
+### Ampliaciones incorporadas en v1.3
+
+| Ampliación | Descripción | Verificación |
+| --- | --- | --- |
+| **Detección nueva** | `D-FINE` (365 clases, foto completa y por zonas) y `EoMT` (escena) sustituyen a DETR; `SAM 2.1` sustituye a MobileSAM. | 100 fotos de COCO con etiquetas de LVIS, no usadas para ajustar nada: encuentra el 42 % de todos los objetos etiquetados (antes 28 %), 31 % con silueta fina (antes 19 %) y 8 repetidos (antes 122). En una RTX 2050 la lista aparece en 0,5 s de mediana (antes 2 s) |
+| **Clic sobre lo que se ve** | Un clic en una persona, un animal o un vehículo lo selecciona entero. | 43 objetos etiquetados: acierta el 91 % (72 % sin esta mejora) |
+| **Recuadro sin precisión** | Un recuadro dibujado a mano se ajusta al objeto reconocido que rodea; si queda dentro de él, se respeta para elegir solo una parte. La sombra ya no incluye los objetos vecinos. | 268 recuadros con error de hasta un 25 %: silueta fina en el 62 % de los objetos sueltos (antes del ajuste, 54 %) y en el 70 % de las partes (63 %) |
+| **Memoria de la gráfica** | Las redes que no se usan durante tres minutos se descargan, y antes si falta espacio. Las siluetas y la escena se calculan a media precisión en la gráfica: mitad de memoria y el doble de rápido, con la misma calidad en 583 objetos etiquetados. | `memory_is_given_back_and_everything_keeps_working` |
 
 ### Ampliaciones incorporadas en v1.2
 
@@ -179,7 +188,7 @@ El documento original establece una sesión típica de trabajo que valida el flu
 | **CP07** | Validación canónica de rutas, exportación atómica anti-colisiones sin GPS ni sobrescritura de originales y diagnóstico sanitizado. | `cp07_security_exports_and_sanitized_diagnostics` (`lib.rs`) |
 | **CP08** | Paridad visual y numérica entre GPU WGSL y CPU, más conmutación segura en tiempo de ejecución. | `cp08_gpu_wgsl_matches_cpu_and_runtime_toggle` (`lib.rs`) y `gpu_cpu_parity_across_camera_profiles` (`functional_audit.rs`) |
 | **CP09** | Empaquetado release, arranque estable en Windows 11, instalador NSIS offline e integridad `SHA-256`. | `npm run tauri build` + prueba de estabilidad en vivo + [`SHA256SUMS.txt`](../SHA256SUMS.txt) |
-| **Extras v1.0** | Sesión de 120 fotos, formatos universales, suite HSL/Calibración, rotación de máscaras en *photo-space*, IA ONNX (DETR/SAM/MODNet) y escalas Display P3 / Adobe RGB. | `reference_session_120_photos_end_to_end`, `universal_photo_formats_decode_and_import`, `full_color_suite_hsl_calibration_and_grading`, `f02_masks_preserve_outside_pixels_and_auto_detect_subject_and_object`, `mask_photo_space_rotates_and_straightens_with_photo`, `onnx_neural_ai_and_gpu_vram_benchmark`, `real_photo_ai_models_and_layer_quality`, `color_scale_detection_display_p3_adobe_rgb_and_camera_archetypes` |
+| **Extras v1.0** | Sesión de 120 fotos, formatos universales, suite HSL/Calibración, rotación de máscaras en *photo-space*, IA ONNX (detección, siluetas y retrato) y escalas Display P3 / Adobe RGB. | `reference_session_120_photos_end_to_end`, `universal_photo_formats_decode_and_import`, `full_color_suite_hsl_calibration_and_grading`, `f02_masks_preserve_outside_pixels_and_auto_detect_subject_and_object`, `mask_photo_space_rotates_and_straightens_with_photo`, `onnx_neural_ai_and_gpu_vram_benchmark`, `real_photo_ai_models_and_layer_quality`, `color_scale_detection_display_p3_adobe_rgb_and_camera_archetypes` |
 
 ---
 

@@ -3,6 +3,8 @@ pub mod camera_profiles;
 pub mod catalog;
 pub mod color;
 pub mod decode;
+#[cfg_attr(not(feature = "ai-onnx"), allow(dead_code))]
+mod detection;
 pub mod diagnostics;
 pub mod error;
 pub mod export;
@@ -1219,7 +1221,7 @@ mod tests {
         );
     }
 
-    /// Verifies our local ONNX multi-model AI engine (DETR-Panoptic + MobileSAM + MODNet)
+    /// Verifies our local ONNX multi-model AI engine (D-FINE + EoMT + SAM 2.1 + MODNet)
     /// AND benchmarks the RTX 2050 VRAM-resident GPU pipeline vs CPU parity across full color suite!
     #[test]
     fn onnx_neural_ai_and_gpu_vram_benchmark() {
@@ -1283,12 +1285,13 @@ mod tests {
             max_diff
         );
 
-        // 2. Verify real ONNX AI models (DETR-Panoptic, MODNet, MobileSAM) execute cleanly locally!
+        // 2. Verify real ONNX AI models (D-FINE, EoMT, SAM 2.1, MODNet) execute cleanly locally!
+        let _turn = crate::ai_segmentation::one_at_a_time();
         let ai = AiSegmentationEngine::new(None);
         let st = ai.status();
         println!("[AI-ENGINE] status={:?}", st);
         assert!(st.models_ready, "Bundled ONNX models should be discovered in workspace");
-        assert!(st.has_detr && st.has_modnet && st.has_sam);
+        assert!(st.has_detector && st.has_modnet && st.has_sam);
 
         // Create a crisp synthetic portrait scene (sky + dark green backdrop + bright skin/torso person silhouette)
         let pw = 320u32;

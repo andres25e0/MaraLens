@@ -163,7 +163,7 @@ export const PreferencesDialog: React.FC<PreferencesDialogProps> = ({
                   IA de capas 100 % local:{" "}
                   <strong style={{ color: status.ai.models_ready ? "#6ee7a0" : "var(--text-secondary)" }}>
                     {status.ai.models_ready
-                      ? `DETR-Panoptic · MobileSAM · MODNet (${status.ai.execution_provider})`
+                      ? `D-FINE · EoMT · SAM 2.1 · MODNet (${status.ai.execution_provider})`
                       : "Respaldo CV local"}
                   </strong>
                 </div>

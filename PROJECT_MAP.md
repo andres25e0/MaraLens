@@ -33,7 +33,7 @@ flowchart TD
         PIPE["pipeline.rs (Motor lineal f32 CPU Rayon, Curvas Fritsch-Carlson, Detalle por bloques)"]
         GPU["gpu.rs (Compute Shader WGSL residente en VRAM + Histograma atómico GPU)"]
         MSK["masks.rs (Evaluación de máscaras photo-space, pincel, caché LRU de alfa)"]
-        AI["ai_segmentation.rs (ONNX Runtime DirectML/CPU: DETR-Panoptic + MobileSAM + MODNet + LaMa)"]
+        AI["ai_segmentation.rs (ONNX Runtime DirectML/CPU: D-FINE + EoMT + SAM 2.1 + MODNet + LaMa)"]
         CV["segmentation.rs (Respaldo CV clásico + Auto-Tono)"]
         CAT["catalog.rs (Catálogo SQLite WAL atómico, historial, presets, lotes, respaldos)"]
         EXP["export.rs (Exportación atómica JPEG/TIFF-16/PNG-8 sin GPS, sin sobrescribir originales)"]
@@ -119,14 +119,15 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [masks.rs](crates/maralens-engine/src/masks.rs) | Evaluación de máscaras no destructivas (Radial isotrópica, Lineal, Pincel, IA Persona/Sujeto/Cielo/Objeto/Capa, Luminancia y Color), caché LRU de alfa (`MASK_ALPHA_CACHE`), rasterización de trazos y mezcla local en espacio lineal. |
 | [pipeline.rs](crates/maralens-engine/src/pipeline.rs) | Evaluador de píxeles en CPU (`PreparedPixelParams`), interpolador de curvas `CurveLut` (Fritsch-Carlson), Claridad, reducción de ruido/enfoque por bloques con halo sin costuras e histograma RGB de 256 bins. |
 | [gpu.rs](crates/maralens-engine/src/gpu.rs) | Compute Shader WGSL (`wgpu`) residente en VRAM (`ResidentGpuSlot`) con paridad exacta frente a CPU (incluye Perfil de Cámara, Calibración, HSL, Color Grading, Curvas e histograma atómico en GPU). |
-| [ai_segmentation.rs](crates/maralens-engine/src/ai_segmentation.rs) | Motor IA local multi-modelo sobre ONNX Runtime (`ort` + DirectML GPU / CPU): **DETR-ResNet50-Panoptic** (200 clases COCO-Panoptic completas a 800 px), **MobileSAM** (fusión multi-punto positivo+negativo + selección coherente de objeto completo), **MODNet** (recorte fino de cabello con protección anti-falsos positivos en mascotas/paisajes) y Guided Filter. |
+| [ai_segmentation.rs](crates/maralens-engine/src/ai_segmentation.rs) | Motor IA local multi-modelo sobre ONNX Runtime (`ort` + DirectML GPU / CPU): **D-FINE** (cajas de 365 clases, foto completa y por zonas), **EoMT** (escena completa: cielo, vegetación, arquitectura), **SAM 2.1** (siluetas por lotes y clics), **MODNet** (recorte fino de cabello con protección anti-falsos positivos en mascotas/paisajes) y Guided Filter. Carga las redes cuando hacen falta y devuelve la memoria de la gráfica cuando no se usan. |
+| [detection.rs](crates/maralens-engine/src/detection.rs) | Qué hay en la foto: nombres en español de todas las clases, zonas, unión de las respuestas de D-FINE y EoMT, repetidos, lo que lleva puesto cada persona, sujeto principal y acercamientos a los objetos pequeños. |
 | [removal.rs](crates/maralens-engine/src/removal.rs) | Eliminación de objetos: máscaras compactas (RLE), detección de la sombra, relleno con **LaMa** a 512 px por zona, textura fina copiada a resolución nativa y parches independientes de la resolución. |
 | [segmentation.rs](crates/maralens-engine/src/segmentation.rs) | Respaldo clásico de visión por computadora (Sujeto, Cielo, Objeto) y algoritmo de Auto-Tono en 1 clic. |
 | [catalog.rs](crates/maralens-engine/src/catalog.rs) | Catálogo SQLite WAL no destructivo, importación paralela en transacción única, historial Undo/Redo por foto, filtros, revinculación con SHA-256, ajustes JSON, sincronización por lotes atómica y respaldos en caliente. |
 | [export.rs](crates/maralens-engine/src/export.rs) | Planificación anti-colisiones y exportación atómica (temporal → validación → publicación) en JPEG, TIFF 16-bit y PNG 8-bit con incrustación ICC y eliminación de GPS. |
 | [security.rs](crates/maralens-engine/src/security.rs) | Validación canónica de rutas autorizadas (`AuthorizedScope`) y detección de unidades extraíbles en Windows. |
 | [error.rs](crates/maralens-engine/src/error.rs) y [diagnostics.rs](crates/maralens-engine/src/diagnostics.rs) | Códigos de error estructurados y registro de diagnósticos sanitizados sin datos personales. |
-| [tests/functional_audit.rs](crates/maralens-engine/tests/functional_audit.rs) | Auditoría funcional completa: pruebas sobre fotografías reales (IA DETR/SAM/MODNet), escalas de color Display P3 / Adobe RGB, perfiles Canon/Sony/Apple y paridad CPU vs GPU WGSL. |
+| [tests/functional_audit.rs](crates/maralens-engine/tests/functional_audit.rs) | Auditoría funcional completa: pruebas sobre fotografías reales (IA de detección, siluetas y retrato), escalas de color Display P3 / Adobe RGB, perfiles Canon/Sony/Apple y paridad CPU vs GPU WGSL. |
 | [tests/regressions.rs](crates/maralens-engine/tests/regressions.rs) | Pruebas de los fallos corregidos en la versión 1.1.0: importación, lotes, historial, geometría, máscaras y exportación. |
 
 ---
@@ -141,7 +142,7 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [src/commands.rs](src-tauri/src/commands.rs) | `AppState` y comandos `#[tauri::command]` asíncronos (importación, render binario IPC, detección IA, presets, lotes y exportación). |
 | [src/monitor.rs](src-tauri/src/monitor.rs) | Lectura del perfil ICC del monitor activo en Windows (`WcsGetDefaultColorProfile`). |
 | [tauri.conf.json](src-tauri/tauri.conf.json) | Configuración de ventana, capacidades mínimas, empaquetado NSIS offline y recursos (`DirectML.dll` + modelos `.onnx`). [nsis/un-clic.nsh](src-tauri/nsis/un-clic.nsh) hace que el instalador funcione con un solo clic. |
-| `resources/models/` | Redes neuronales locales open-source (`detr_panoptic.onnx`, `mobilesam_encoder.onnx`, `mobilesam_decoder.onnx`, `modnet_portrait.onnx`, `lama_inpaint.onnx`) + `DirectML.dll`. |
+| `resources/models/` | Redes neuronales locales open-source (`dfine_objects365.onnx`, `eomt_panoptic.onnx`, `sam2_encoder.onnx`, `sam2_decoder.onnx`, `modnet_portrait.onnx`, `lama_inpaint.onnx`) + `DirectML.dll`. |
 
 ---
 
@@ -156,9 +157,9 @@ Biblioteca 100 % independiente de la interfaz, testeable sin ventana y preparada
 | [src/utils/useRemoval.ts](src/utils/useRemoval.ts) & [removalShapes.ts](src/utils/removalShapes.ts) | Selección de lo que se va a eliminar (clic, recuadro, pincel, deshacer) y operaciones sobre sus máscaras. |
 | [src/utils/hooks.ts](src/utils/hooks.ts) | Hooks compartidos: manejadores estables, acciones diferidas y carga de miniaturas solo cuando se ven. |
 | [src/utils/format.ts](src/utils/format.ts) | Etiquetas localizadas en español (grupos, perfiles de cámara, espacios de color, proporciones) e interpolador SVG de curvas. |
-| [src/components/ViewportCanvas.tsx](src/components/ViewportCanvas.tsx) | Lienzo interactivo Zero-Copy, zoom real 100 %, vista Antes/Después dividida, recorte interactivo, pincel, caja MobileSAM y manija de rotación directa en máscaras radiales. |
+| [src/components/ViewportCanvas.tsx](src/components/ViewportCanvas.tsx) | Lienzo interactivo Zero-Copy, zoom real 100 %, vista Antes/Después dividida, recorte interactivo, pincel, caja de selección y manija de rotación directa en máscaras radiales. |
 | [src/components/RightPanel.tsx](src/components/RightPanel.tsx) | Panel de Revelado (`React.memo`): Histograma, **Selector de Perfil de Cámara y Escala de Color**, Luz, Balance de Blancos, Presencia, Color, Calibración RGB/Blancos, HSL 8 bandas, Gradación 3 vías, Curvas, Detalle y pestañas de Máscaras/Recorte. |
-| [src/components/MasksPanel.tsx](src/components/MasksPanel.tsx) | Estudio de Capas IA (descubrimiento multi-capa, Persona, Sujeto, Cielo, Objeto MobileSAM) y controles locales de cada máscara. |
+| [src/components/MasksPanel.tsx](src/components/MasksPanel.tsx) | Estudio de Capas IA (descubrimiento multi-capa, Persona, Sujeto, Cielo, Objeto) y controles locales de cada máscara. |
 | [src/components/RemovalPanel.tsx](src/components/RemovalPanel.tsx) & [RemovalOverlay.tsx](src/components/RemovalOverlay.tsx) | Pestaña **Borrar** y la selección en rojo dibujada sobre la foto. |
 | [src/components/LeftPanel.tsx](src/components/LeftPanel.tsx) | Navegador, árbol de carpetas, filtros combinables, ajustes preestablecidos JSON e historial de revisiones. |
 | [src/components/LibraryGrid.tsx](src/components/LibraryGrid.tsx) & [Filmstrip.tsx](src/components/Filmstrip.tsx) | Cuadrícula de biblioteca y tira inferior de miniaturas con concurrencia limitada y limpieza de Blob URLs. |

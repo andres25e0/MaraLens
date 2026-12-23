@@ -1,4 +1,4 @@
-# Guía de Uso — MaraLens v1.2
+# Guía de Uso — MaraLens v1.3
 
 Bienvenido a **MaraLens**, un editor fotográfico no destructivo, 100 % local y de código abierto (`GPL-3.0`) para **Windows 11 x64**. Esta guía explica cómo instalarlo, organizar tu biblioteca, revelar tus fotografías con perfiles de cámara y máscaras con IA local, y exportar resultados seguros sin alterar jamás tus archivos originales.
 
@@ -102,10 +102,10 @@ El motor procesa todas las imágenes en **RGB lineal de 32 bits en coma flotante
 Presiona `M` o abre la pestaña **Máscaras** en el panel derecho para editar zonas concretas de la fotografía:
 
 - **Detección automática de capas (IA Local):**
-  - **Descubrir capas:** ejecuta `DETR-ResNet50-Panoptic` (200 clases) para listar automáticamente personas, cielo, animales, vehículos, vegetación o arquitectura en la imagen.
-  - **Persona:** combina detección panóptica + `MODNet` para lograr un recorte limpio incluso en el cabello (protegido contra falsos positivos en mascotas o paisajes).
+  - **Descubrir capas:** busca en toda la foto y lista cada persona, animal, vehículo y objeto (reconoce más de 300 clases de cosas), además del cielo, la vegetación y la arquitectura. En fotos grandes también mira por zonas, para no pasar por alto lo pequeño.
+  - **Persona:** combina la detección con `MODNet` para lograr un recorte limpio incluso en el cabello (protegido contra falsos positivos en mascotas o paisajes).
   - **Sujeto / Cielo:** segmentación en 1 clic sin salir de tu PC.
-  - **Objeto (MobileSAM):** haz clic o dibuja un recuadro sobre cualquier elemento específico y refina con puntos positivos/negativos.
+  - **Objeto:** haz clic o dibuja un recuadro sobre cualquier elemento específico y refina con puntos positivos/negativos. Un clic sobre una persona, un animal o un vehículo lo selecciona entero; si solo quieres una parte, como la camisa, enciérrala en un recuadro.
 - **Máscaras paramétricas y de rango:** Degradado **Radial** (con manija interactiva de rotación), Degradado **Lineal**, **Pincel** manual, **Rango de Luminancia** y **Rango de Color**.
 - **Anclaje geométrico real (*Photo-Space*):** todas las máscaras (incluidas IA, pincel, radiales y lineales) quedan fijadas a las coordenadas de la fotografía; si rotas, enderezas o recortas después, las máscaras giran y se ajustan en perfecta sincronía con la imagen.
 
@@ -116,8 +116,8 @@ Presiona `M` o abre la pestaña **Máscaras** en el panel derecho para editar zo
 Presiona `B` o abre la pestaña **Borrar** en el panel derecho. Todo ocurre en tu computadora: no se envía ninguna foto a internet.
 
 1. **Elige qué quitar.** Puedes combinar estas formas:
-   - **Detección automática:** al abrir la pestaña, MaraLens busca personas, animales, vehículos y objetos. Márcalos en la lista o haz clic sobre ellos en la foto.
-   - **Clic o recuadro:** con la herramienta **Objeto**, haz clic en cualquier otra cosa o enciérrala en un recuadro.
+   - **Detección automática:** al abrir la pestaña, MaraLens busca personas, animales, vehículos y objetos. Primero muestra la lista y enseguida mira de cerca los más pequeños para afinar su contorno. Lo que lleva puesto una persona (gorra, lentes, zapatos) se selecciona junto con ella. Márcalos en la lista o haz clic sobre ellos en la foto.
+   - **Clic o recuadro:** con la herramienta **Objeto**, haz clic en cualquier otra cosa o enciérrala en un recuadro. No hace falta que sea exacto: si rodea algo reconocido, se ajusta solo.
    - **A mano:** pinta la zona con el **Pincel** y corrige con el **Borrador**. Sirve para cables, manchas, basura o reflejos.
 2. **Ajusta la selección**, que se ve en rojo. **Ampliar** y **Reducir** mueven su borde, y `Ctrl + Z` deshace el último cambio. Con **Incluir la sombra del objeto** se marca también su sombra.
 3. **Pulsa «Eliminar lo seleccionado»** o la tecla `Intro`.

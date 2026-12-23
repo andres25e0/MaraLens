@@ -133,7 +133,7 @@ fn real_photo_ai_models_and_layer_quality() {
     let ai = AiSegmentationEngine::new(None);
     let st = ai.status();
     println!("AI Status: {:?}", st);
-    assert!(st.models_ready && st.has_detr && st.has_modnet && st.has_sam);
+    assert!(st.models_ready && st.has_detector && st.has_modnet && st.has_sam);
 
     // 1. Astronaut: print ASCII map of Persona 1 and all layers
     let astro = decode_to_linear_preview(&bench_dir.join("astronaut.png"), 1024).unwrap();

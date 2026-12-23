@@ -307,7 +307,7 @@ export interface RemovalLayer {
 
 export interface AiEngineStatus {
   models_ready: boolean;
-  has_detr: boolean;
+  has_detector: boolean;
   has_modnet: boolean;
   has_sam: boolean;
   has_inpaint: boolean;

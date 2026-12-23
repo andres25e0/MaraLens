@@ -199,13 +199,13 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
             </span>
           </div>
 
-          {/* Flagship Multi-Layer Discovery (DETR-Panoptic + MobileSAM + MODNet!) */}
+          {/* Flagship Multi-Layer Discovery (D-FINE + EoMT + SAM 2.1 + MODNet) */}
           <button
             type="button"
             className="ml-btn ml-btn-primary"
             disabled={disabled || detecting}
             onClick={onDetectAllLayers}
-            title="Analiza la foto completa con redes neuronales locales (DETR-Panoptic + MobileSAM + MODNet) para detectar personas individuales, cielo, objetos y fondo"
+            title="Busca en la foto personas, animales, vehículos y más de 300 clases de objetos, además del cielo, la vegetación y el fondo. Todo ocurre en tu computadora"
           >
             <Sparkles size={13} />
             {detecting && detectingStatus ? detectingStatus : "Detectar todas las capas (IA)"}
@@ -293,7 +293,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
               className="ml-btn ml-btn-sm"
               disabled={disabled || detecting}
               onClick={onCreateAutoPerson}
-              title="Detecta personas con precisión de cabello (DETR + MobileSAM + MODNet)"
+              title="Detecta a las personas y recorta con cuidado el cabello"
             >
               <UserRound size={12} />
               Persona
@@ -325,7 +325,7 @@ export const MasksPanel: React.FC<MasksPanelProps> = React.memo(({
             className={`ml-btn ${objectPickActive ? "ml-btn-active" : ""}`}
             disabled={disabled || detecting}
             onClick={onToggleObjectPick}
-            title="Segment Anything (MobileSAM) local: haz clic o arrastra un recuadro sobre cualquier persona u objeto"
+            title="Haz clic o arrastra un recuadro sobre cualquier persona u objeto"
           >
             <Crosshair size={13} />
             {objectPickActive

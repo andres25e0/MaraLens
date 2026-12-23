@@ -764,7 +764,7 @@ pub async fn detect_all_ai_layers(
     .map_err(|e| format!("Error al detectar capas IA: {}", e))?
 }
 
-/// High-accuracy neural Person cutout (DETR + MobileSAM + MODNet hair matting) in photo-space!
+/// High-accuracy neural Person cutout (detector + SAM 2.1 + MODNet hair matting) in photo-space!
 #[tauri::command]
 pub async fn detect_mask_person(
     state: State<'_, AppState>,
@@ -820,7 +820,7 @@ pub async fn detect_mask_sky(
     .map_err(|e| format!("Error al detectar cielo: {}", e))?
 }
 
-/// MobileSAM interactive click / bounding-box object isolation in EXIF-oriented photo space!
+/// SAM 2.1 interactive click / bounding-box object isolation in EXIF-oriented photo space!
 #[tauri::command]
 pub async fn detect_mask_object(
     state: State<'_, AppState>,
@@ -910,7 +910,9 @@ pub async fn select_object_to_remove(
             width: mask.width as u16,
             height: mask.height as u16,
             coverage_pct: mask.coverage_pct(),
-            shadow_rle: maralens_engine::removal::cast_shadow(&img, &mask, &[])
+            shadow_rle: st
+                .ai_engine
+                .shadow_of(&photo_key, &img, &mask)
                 .map(|shadow| encode_rle(&shadow))
                 .unwrap_or_default(),
             mask_rle: encode_rle(&mask),

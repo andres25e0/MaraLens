@@ -80,6 +80,10 @@ ShowInstDetails nevershow
 !macroend
 
 !macro NSIS_HOOK_PREINSTALL
+  ; Modelos de la versión 1.2 y anteriores, que ya no se usan (89 MB).
+  Delete "$INSTDIR\resources\models\detr_panoptic.onnx"
+  Delete "$INSTDIR\resources\models\mobilesam_encoder.onnx"
+  Delete "$INSTDIR\resources\models\mobilesam_decoder.onnx"
   ${If} $OneClick = 1
     ${If} $LANGUAGE = ${LANG_SPANISH}
       !insertmacro MUI_HEADER_TEXT "Instalando ${PRODUCTNAME} ${VERSION}" "Tarda alrededor de un minuto. La aplicación se abrirá sola al terminar."

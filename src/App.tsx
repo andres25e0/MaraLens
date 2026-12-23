@@ -773,7 +773,7 @@ export const App: React.FC = () => {
   };
 
   const handleDetectAllLayers = () =>
-    runDetection("Analizando capas (DETR + SAM + MODNet)…", async (photoId) => {
+    runDetection("Buscando todo lo que hay en la foto…", async (photoId) => {
       const layers = await backend.detectAllAiLayers(photoId, 18);
       if (editablePhotoId() !== photoId) return;
       setDetectedLayers(layers);
@@ -860,7 +860,7 @@ export const App: React.FC = () => {
     });
 
   const handleDetectObjectBox = (seedX: number, seedY: number, boxW: number, boxH: number) =>
-    runDetection("Segmentando objeto (MobileSAM)…", async (photoId) => {
+    runDetection("Recortando el objeto…", async (photoId) => {
       setObjectPickActive(false);
       const det = await backend.detectMaskObject(photoId, seedX, seedY, boxW, boxH, 52, 18);
       const count = await addMasks(photoId, "Máscara IA (SAM): Objeto", (n) => [
@@ -879,7 +879,7 @@ export const App: React.FC = () => {
         }),
       ]);
       if (count > 0) {
-        pushToast("Objeto segmentado con MobileSAM. Puedes afinar detalles con «Añadir/Restar pincel».");
+        pushToast("Objeto seleccionado. Puedes afinar detalles con «Añadir/Restar pincel».");
       }
     });
 

@@ -39,13 +39,13 @@ pub fn run() {
                 .resource_dir()
                 .ok()
                 .map(|r| r.join("resources").join("models"))
-                .filter(|p| p.join("detr_panoptic.onnx").is_file() || p.join("mobilesam_encoder.onnx").is_file())
+                .filter(|p| maralens_engine::ai_segmentation::is_models_dir(p))
                 .or_else(|| {
                     app.path()
                         .resource_dir()
                         .ok()
                         .map(|r| r.join("models"))
-                        .filter(|p| p.join("detr_panoptic.onnx").is_file() || p.join("mobilesam_encoder.onnx").is_file())
+                        .filter(|p| maralens_engine::ai_segmentation::is_models_dir(p))
                 });
 
             let state = AppState::initialize(data_dir, models_dir)

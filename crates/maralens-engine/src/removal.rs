@@ -118,33 +118,29 @@ impl BinaryMask {
     /// Adds the parts of `other` that are missing here and are more than `2 * radius` pixels thick,
     /// which leaves out the thin bands where two outlines of the same object disagree.
     pub fn add_solid_parts(&mut self, other: &BinaryMask, radius: f32) {
-        let missing = BinaryMask {
-            data: self.data.iter().zip(&other.data).map(|(&a, &b)| (a == 0 && b != 0) as u8).collect(),
-            ..*other
-        };
-        let outside: Vec<u8> = missing.data.iter().map(|&v| 1 - v).collect();
+        let (w, h) = (self.width, self.height);
+        let missing: Vec<u8> = self.data.iter().zip(&other.data).map(|(&a, &b)| (a == 0 && b != 0) as u8).collect();
+        let Some(bounds) = bounds_where(&missing, w, |&v| v != 0) else { return };
+        let window = Window::around(bounds, 1, w, h);
+        let missing = window.cut(&missing, w);
+        let outside: Vec<u8> = missing.iter().map(|&v| 1 - v).collect();
         let mut core = BinaryMask {
-            data: squared_distance(&outside, other.width, other.height)
+            data: squared_distance(&outside, window.width(), window.height())
                 .into_iter()
                 .map(|d| (d > radius * radius) as u8)
                 .collect(),
-            ..*other
+            width: window.width(),
+            height: window.height(),
         };
         core.dilate(radius + 1.0);
-        for ((slot, &c), &m) in self.data.iter_mut().zip(&core.data).zip(&missing.data) {
-            *slot |= c & m;
+        for (i, (&c, &m)) in core.data.iter().zip(&missing).enumerate() {
+            self.data[(window.y0 + i / core.width) * w + window.x0 + i % core.width] |= c & m;
         }
     }
 
     /// x0, y0, x1, y1 (exclusive end).
-    fn bounds(&self) -> Option<[usize; 4]> {
-        let mut out = [usize::MAX, usize::MAX, 0, 0];
-        for (y, row) in self.data.chunks_exact(self.width.max(1)).enumerate() {
-            let Some(first) = row.iter().position(|&v| v != 0) else { continue };
-            let last = row.iter().rposition(|&v| v != 0).unwrap_or(first);
-            out = [out[0].min(first), out[1].min(y), out[2].max(last + 1), y + 1];
-        }
-        (out[3] > 0).then_some(out)
+    pub(crate) fn bounds(&self) -> Option<[usize; 4]> {
+        bounds_where(&self.data, self.width, |&v| v != 0)
     }
 
     /// Fills areas completely enclosed by the mask (gaps between arms, wheels, handles...).
@@ -209,6 +205,61 @@ pub(crate) fn validate_rle(width: u16, height: u16, rle: &[u8]) -> EngineResult<
     rle_runs(rle, width as usize * height as usize).map(|_| ())
 }
 
+/// Part of an image: most objects take up a small one, and working only there saves most of the time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Window {
+    pub x0: usize,
+    pub y0: usize,
+    pub x1: usize,
+    pub y1: usize,
+}
+
+impl Window {
+    /// These bounds (x0, y0, x1, y1) and a margin, without leaving the image.
+    pub fn around(bounds: [usize; 4], margin: usize, w: usize, h: usize) -> Self {
+        Self {
+            x0: bounds[0].saturating_sub(margin),
+            y0: bounds[1].saturating_sub(margin),
+            x1: (bounds[2] + margin).min(w),
+            y1: (bounds[3] + margin).min(h),
+        }
+    }
+
+    pub fn width(&self) -> usize {
+        self.x1 - self.x0
+    }
+
+    pub fn height(&self) -> usize {
+        self.y1 - self.y0
+    }
+
+    /// Copies this part of an image `w` values wide.
+    pub fn cut<T: Copy>(&self, data: &[T], w: usize) -> Vec<T> {
+        (self.y0..self.y1).flat_map(|y| &data[y * w + self.x0..y * w + self.x1]).copied().collect()
+    }
+
+    /// Puts a piece back in its place, in an image `w` values wide.
+    pub fn paste<T: Copy>(&self, piece: &[T], data: &mut [T], w: usize) {
+        for (y, row) in (self.y0..self.y1).zip(piece.chunks_exact(self.width().max(1))) {
+            data[y * w + self.x0..y * w + self.x1].copy_from_slice(row);
+        }
+    }
+}
+
+/// x0, y0, x1, y1 (exclusive end) of the values that count.
+pub(crate) fn bounds_where<T>(data: &[T], w: usize, counts: impl Fn(&T) -> bool) -> Option<[usize; 4]> {
+    let mut out = [usize::MAX, usize::MAX, 0, 0];
+    for (y, row) in data.chunks_exact(w.max(1)).enumerate() {
+        let Some(first) = row.iter().position(&counts) else { continue };
+        let last = row.iter().rposition(&counts).unwrap_or(first);
+        out = [out[0].min(first), out[1].min(y), out[2].max(last + 1), y + 1];
+    }
+    (out[3] > 0).then_some(out)
+}
+
+/// Opacity from which a pixel belongs to the object.
+const SELECTED: u8 = 110;
+
 /// Turns the soft silhouette of a detector into the area to erase: clean, without enclosed gaps, and
 /// slightly larger than the object, whose blurred outline would otherwise survive as a ghost.
 /// `seed` (normalized) keeps only the piece the user pointed at plus other sizeable pieces.
@@ -218,17 +269,38 @@ pub fn selection_from_alpha(
     height: usize,
     seed: Option<(f32, f32)>,
 ) -> BinaryMask {
-    let mut mask = BinaryMask {
-        width,
-        height,
-        data: alpha.iter().map(|&a| (a >= 110) as u8).collect(),
-    };
+    match bounds_where(alpha, width, |&a| a >= SELECTED) {
+        Some(bounds) => {
+            let window = Window::around(bounds, selection_margin(width, height), width, height);
+            selection_in_window(&window.cut(alpha, width), window, width, height, seed)
+        }
+        None => BinaryMask { width, height, data: vec![0; width * height] },
+    }
+}
+
+/// Pixels that `selection_in_window` needs around the object.
+pub(crate) fn selection_margin(width: usize, height: usize) -> usize {
+    width.max(height) / 90 + 2
+}
+
+/// The same when only a part of the silhouette, with its margin, is known: the rest is empty.
+pub(crate) fn selection_in_window(
+    alpha: &[u8],
+    window: Window,
+    full_width: usize,
+    full_height: usize,
+    seed: Option<(f32, f32)>,
+) -> BinaryMask {
+    let (width, height) = (window.width(), window.height());
+    let mut whole = BinaryMask { width: full_width, height: full_height, data: vec![0; full_width * full_height] };
+    let mut mask = BinaryMask { width, height, data: alpha.iter().map(|&a| (a >= SELECTED) as u8).collect() };
     let pieces = regions(&mask.data, width, height, 1);
     let largest = pieces.iter().map(Vec::len).max().unwrap_or(0);
-    let seed_index = seed.map(|(x, y)| {
-        let sx = ((x * width as f32) as usize).min(width.saturating_sub(1));
-        let sy = ((y * height as f32) as usize).min(height.saturating_sub(1));
-        sy * width + sx
+    let seed_index = seed.and_then(|(x, y)| {
+        let sx = ((x * full_width as f32) as usize).min(full_width.saturating_sub(1));
+        let sy = ((y * full_height as f32) as usize).min(full_height.saturating_sub(1));
+        let inside = (window.x0..window.x1).contains(&sx) && (window.y0..window.y1).contains(&sy);
+        inside.then(|| (sy - window.y0) * width + sx - window.x0)
     });
     for piece in &pieces {
         let has_seed = seed_index.is_some_and(|s| piece.contains(&s));
@@ -240,19 +312,20 @@ pub fn selection_from_alpha(
     }
     let area = mask.data.iter().filter(|&&v| v != 0).count();
     if area == 0 {
-        return mask;
+        return whole;
     }
     mask.fill_enclosed(area / 12);
-    let long = width.max(height) as f32;
+    let long = full_width.max(full_height) as f32;
     mask.dilate(((area as f32).sqrt() * 0.022).clamp(long * 0.0035, long * 0.011));
-    mask
+    window.paste(&mask.data, &mut whole.data, full_width);
+    whole
 }
 
 /// Shadow that an object casts on the ground, without the object itself. Left in place it gives the
 /// removal away, and the network tends to continue it across the hole. `None` unless it clearly is a
 /// shadow: the colour of the ground but darker, touching the lower part of the object and ending
-/// nearby. `others` are objects whose pixels can never be part of it.
-pub fn cast_shadow(img: &LinearImage, object: &BinaryMask, others: &[&BinaryMask]) -> Option<BinaryMask> {
+/// nearby. `taken` are the pixels of all the objects, which can never be part of it.
+pub fn cast_shadow(img: &LinearImage, object: &BinaryMask, taken: Option<&BinaryMask>) -> Option<BinaryMask> {
     const GRID: f32 = 300.0;
     let (w, h) = (object.width, object.height);
     let [ox0, oy0, ox1, oy1] = object.bounds()?.map(|v| v as f32);
@@ -287,7 +360,7 @@ pub fn cast_shadow(img: &LinearImage, object: &BinaryMask, others: &[&BinaryMask
     let cells = || (0..gw * gh).map(|i| (i % gw, i / gw));
     let own: Vec<u8> = cells().map(|(x, y)| inside(object, x, y) as u8).collect();
     let ground: Vec<bool> = cells()
-        .map(|(x, y)| own[y * gw + x] == 0 && !others.iter().any(|m| inside(m, x, y)))
+        .map(|(x, y)| own[y * gw + x] == 0 && !taken.is_some_and(|m| inside(m, x, y)))
         .collect();
     let colours: Vec<[f32; 3]> = cells().map(|(x, y)| colour(x, y)).collect();
     let distance = squared_distance(&own, gw, gh);
@@ -1468,7 +1541,7 @@ mod tests {
             })
         };
 
-        let found = cast_shadow(&photo([0.2, 0.22, 0.3], false), &object, &[]).expect("sombra");
+        let found = cast_shadow(&photo([0.2, 0.22, 0.3], false), &object, None).expect("sombra");
         let real = |i: usize| in_shadow((i % 400) as u32, (i / 400) as u32) && object.data[i] == 0;
         let hit = (0..400 * 300).filter(|&i| real(i) && found.data[i] != 0).count();
         let total = (0..400 * 300).filter(|&i| real(i)).count();
@@ -1477,10 +1550,10 @@ mod tests {
         assert!(extra < total / 2, "sobran {extra} de {total}");
 
         // Something red, a dark floor and another object are not shadows.
-        assert!(cast_shadow(&photo([1.0, 0.1, 0.1], false), &object, &[]).is_none());
-        assert!(cast_shadow(&photo([0.2, 0.2, 0.2], true), &object, &[]).is_none());
+        assert!(cast_shadow(&photo([1.0, 0.1, 0.1], false), &object, None).is_none());
+        assert!(cast_shadow(&photo([0.2, 0.2, 0.2], true), &object, None).is_none());
         let other = boxed(195, 180, 285, 210);
-        assert!(cast_shadow(&photo([0.2, 0.2, 0.2], false), &object, &[&other]).is_none());
+        assert!(cast_shadow(&photo([0.2, 0.2, 0.2], false), &object, Some(&other)).is_none());
     }
 
     #[test]

@@ -28,12 +28,21 @@ Todos los componentes incluidos cuentan con licencias compatibles con la distrib
 
 | Modelo (`src-tauri/resources/models/`) | Uso en MaraLens | Licencia |
 | --- | --- | --- |
-| `detr_panoptic.onnx` (`facebook/detr-resnet-50-panoptic`) | Detección panóptica de 200 clases (personas, objetos, cielo, vegetación, arquitectura) | Apache-2.0 |
-| `mobilesam_encoder.onnx` + `mobilesam_decoder.onnx` (`MobileSAM`) | Segmentación interactiva clic/recuadro y refinamiento multi-punto de contornos | MIT / Apache-2.0 |
+| `dfine_objects365.onnx` ([`D-FINE-M`](https://github.com/Peterande/D-FINE), entrenado con Objects365) | Encuentra y nombra objetos de 365 clases | Apache-2.0 (ver nota sobre Objects365) |
+| `eomt_panoptic.onnx` ([`EoMT-S`](https://github.com/tue-mps/eomt), entrenado con COCO) | Separa la escena completa: cielo, vegetación, arquitectura y objetos comunes | MIT |
+| `sam2_encoder.onnx` + `sam2_decoder.onnx` ([`SAM 2.1 Tiny`](https://github.com/facebookresearch/sam2)) | Silueta exacta de cada objeto detectado, y selección por clic o recuadro | Apache-2.0 |
 | `modnet_portrait.onnx` (`MODNet`) | Recorte fino de cabello y siluetas de retrato humano | Apache-2.0 |
 | `lama_inpaint.onnx` ([`LaMa`, `advimman/lama`](https://github.com/advimman/lama)) | Rellena el hueco que deja un objeto eliminado | Apache-2.0 |
 
 **Cambios sobre LaMa (sección 4 de la licencia Apache-2.0):** el modelo original fue convertido a ONNX por [`Carve/LaMa-ONNX`](https://huggingface.co/Carve/LaMa-ONNX) y sus pesos comprimidos a 4 y 8 bits por [`othytenk/lama-int4-int8`](https://huggingface.co/othytenk/lama-int4-int8) (`lama_r4.onnx`), ambos bajo Apache-2.0. Para MaraLens se fijó además el tamaño de lote en 1 y se simplificó el grafo con ONNX Runtime, sin cambiar los pesos, para que cargue más rápido.
+
+**Cambios sobre los modelos de detección:** los pesos no se modificaron más allá de guardarlos comprimidos (8 bits en D-FINE y SAM 2.1, 16 bits en EoMT). EoMT y SAM 2.1 se convirtieron además para calcular a media precisión (16 bits).
+
+- D-FINE procede de [`onnx-community/dfine_m_obj365-ONNX`](https://huggingface.co/onnx-community/dfine_m_obj365-ONNX). Se fijó el tamaño de entrada y se reescribieron cuatro multiplicaciones que DirectML calculaba mal, con el mismo resultado matemático.
+- EoMT procede de [`tue-mps/coco_panoptic_eomt_small_640_2x`](https://huggingface.co/tue-mps/coco_panoptic_eomt_small_640_2x) y se convirtió a ONNX para MaraLens.
+- SAM 2.1 procede de [`onnx-community/sam2.1-hiera-tiny-ONNX`](https://huggingface.co/onnx-community/sam2.1-hiera-tiny-ONNX).
+
+**Nota sobre Objects365:** el código y los pesos de D-FINE se publican bajo Apache-2.0, pero sus autores advierten que los pesos entrenados con el conjunto de datos [Objects365](https://www.objects365.org/) podrían estar sujetos a las condiciones de ese conjunto. Quien quiera usar este modelo en un producto comercial debe revisarlas por su cuenta. MaraLens es un proyecto libre y gratuito, y no incluye ninguna imagen de Objects365.
 
 ## Dependencias Frontend (`package-lock.json`)
 
