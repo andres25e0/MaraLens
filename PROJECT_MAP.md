@@ -90,6 +90,7 @@ flowchart LR
 | Archivo / Carpeta | Propósito |
 | --- | --- |
 | [README.md](README.md) | Página principal del proyecto, características, índice de documentación y compilación. |
+| [Documento_Tecnico_MaraLens.pdf](Documento_Tecnico_MaraLens.pdf) y [.docx](Documento_Tecnico_MaraLens.docx) | Documento técnico en formato APA 7: requisitos, normativas, casos de uso, diseño, pruebas y limitaciones. |
 | [Lista_de_requerimientos.pdf](Lista_de_requerimientos.pdf) | Documento original completo de requerimientos funcionales y técnicos (20 páginas). |
 | [docs/REQUISITOS.md](docs/REQUISITOS.md) | Especificación en Markdown y matriz de trazabilidad (`RF01–RF38`, `RNF01–RNF16`, `CP01–CP09`, `F01–F02`). |
 | [docs/GUIA_DE_USO.md](docs/GUIA_DE_USO.md) | Manual de usuario: instalación, flujo de trabajo, atajos de teclado, máscaras IA y exportación. |

@@ -36,6 +36,7 @@ No pide permisos de administrador ni necesita internet: incluye los modelos de I
 
 | Documento | Descripción |
 | --- | --- |
+| [**Documento técnico (PDF)**](Documento_Tecnico_MaraLens.pdf) · [Word](Documento_Tecnico_MaraLens.docx) | Explicación completa en formato APA 7: requisitos, normativas, casos de uso, arquitectura, color, IA, pruebas y limitaciones (67 páginas). |
 | [**Lista de Requerimientos (PDF original)**](Lista_de_requerimientos.pdf) | Especificación técnica y funcional original completa (20 páginas, v1.0). |
 | [**Especificación y Matriz de Requisitos**](docs/REQUISITOS.md) | Versión legible en Markdown con trazabilidad completa (`RF01–RF38`, `RNF01–RNF16`, `CP01–CP09`, `F01–F02`) y mapa de pruebas. |
 | [**Guía de Uso**](docs/GUIA_DE_USO.md) | Manual paso a paso: instalación, importación, atajos de teclado, perfiles de cámara, máscaras IA y exportación segura. |
@@ -72,6 +73,7 @@ MaraLens/
 ├── src/                      # Interfaz React 19 + TypeScript + Vite (estilo Lightroom Classic)
 ├── scripts/                  # Utilidades de compilación (build-exe.mjs)
 ├── docs/                     # Documentación legible en Markdown (REQUISITOS.md, GUIA_DE_USO.md)
+├── Documento_Tecnico_MaraLens.pdf   # Documento técnico en formato APA 7 (también en .docx)
 ├── Lista_de_requerimientos.pdf
 ├── PROJECT_MAP.md            # Diagramas de arquitectura y mapa detallado archivo por archivo
 ├── LICENSE                   # GNU General Public License v3.0 completa
